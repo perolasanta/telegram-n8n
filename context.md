@@ -38,14 +38,14 @@ The application is an async Python service. It is deployed behind FastAPI webhoo
 | `POST /webhook` | Feeds updates from the shared Telegram bot into `dp`. Verifies `X-Telegram-Bot-Api-Secret-Token` with `hmac.compare_digest` when `TELEGRAM_WEBHOOK_SECRET` is set; otherwise 403. |
 | `GET /webhook/whatsapp` | Meta webhook verification using `WHATSAPP_VERIFY_TOKEN`. Unchanged. |
 | `POST /webhook/whatsapp` | Verifies Meta's `X-Hub-Signature-256` over the raw request body with `WHATSAPP_APP_SECRET` (403 on missing/invalid signature), then passes Meta events to `handle_whatsapp_webhook`. Status-only events are ignored. Without the secret the route accepts requests as before. |
-| `POST /webhook/paystack` | Verifies Paystack HMAC, confirms Paystack payments idempotently, handles rejected transfers, notifies the kitchen, deducts stock, and sends a receipt. |
-| `GET /paystack/callback` | Simple browser confirmation page; it does not confirm a payment. |
+| `POST /webhook/paystack` | Verifies Paystack HMAC (SHA-512, unchanged), confirms Paystack payments idempotently, handles rejected transfers, notifies the kitchen, deducts stock, and sends a receipt. Missing/invalid signature (or unset secret) returns 401; unparseable/non-object JSON returns 400; recognized but duplicate, ignored, mismatched, incomplete or already-handled events return 200; an unexpected exception after signature verification returns 500 with the safe reference logged so Paystack can retry confirmation (idempotent). |
+| `GET /paystack/callback` | Simple browser confirmation page; it does not confirm a payment. The `reference`/`trxref` value is HTML-escaped before display. |
 | `POST /webhook/delivery/{restaurant_id}` | Routes Telegram updates to a restaurant-specific delivery bot. Verifies the Telegram secret header when configured. |
-| `POST /admin/paystack/subaccount/{restaurant_id}` | Creates a Paystack subaccount; requires `X-Admin-Key`. |
-| `POST /admin/whatsapp/resync-catalog/{restaurant_id}` | Pushes mapped item availability and visibility to the tenant's Meta catalog; requires `X-Admin-Key`, and returns attempted/synced/failed counts, catalog id, request shape, retry attempts, visibility support, and up to five safe Meta errors. |
-| `POST /admin/reload-delivery-bots` | Loads/removes dedicated delivery bots and re-registers new ones with the Telegram secret when configured; requires `X-Admin-Key`. |
+| `POST /admin/paystack/subaccount/{restaurant_id}` | Creates a Paystack subaccount; requires `X-Admin-Key` (missing or wrong key returns HTTP 401). |
+| `POST /admin/whatsapp/resync-catalog/{restaurant_id}` | Pushes mapped item availability and visibility to the tenant's Meta catalog; requires `X-Admin-Key` (401 on missing/wrong key), and returns attempted/synced/failed counts, catalog id, request shape, retry attempts, visibility support, and up to five safe Meta errors. |
+| `POST /admin/reload-delivery-bots` | Loads/removes dedicated delivery bots and re-registers new ones with the Telegram secret when configured; requires `X-Admin-Key` (401 on missing/wrong key). |
 
-All three admin routes use `hmac.compare_digest` for `X-Admin-Key` and share an in-memory limiter: five failed attempts per client (first `X-Forwarded-For` value, otherwise `request.client.host`) per ten minutes return HTTP 429 with `Retry-After`. A correct key is never throttled and clears that client's failures.
+All three admin routes use `hmac.compare_digest` for `X-Admin-Key` and share an in-memory limiter: a missing or wrong key returns HTTP 401, five failed attempts per client (first `X-Forwarded-For` value, otherwise `request.client.host`) per ten minutes return HTTP 429 with `Retry-After`. A correct key is never throttled and clears that client's failures.
 | `GET /` | Health response. |
 
 On startup the service creates the shared outbound HTTP clients, logs a single warning for each unset optional webhook secret, sets the shared and dedicated Telegram webhooks (including `secret_token` when configured), loads delivery bots, starts the scheduler, and starts an n8n heartbeat task. Scheduled work sends daily reports at 21:00 WAT, weekly reports Monday 08:00 WAT, expires subscriptions shortly after midnight, sends expiry warnings at 09:00 WAT, and prunes WhatsApp processed-message ids at 03:30 WAT. On shutdown the shared clients are closed.
@@ -126,6 +126,19 @@ The base tables predate the migration folder. The following is the application-l
 - Kitchen commands include `/pending`, `/board`, `/order`, `/menu`, and `/restock`; menu controls toggle item availability and composite-option availability.
 - Manager/reporting commands include `/daily_report`, `/weekly_report`, `/monthly_report`, `/register_manager`, and `/set_manager`. `/activate` is restricted by `ADMIN_TELEGRAM_ID`.
 - Delivery staff configuration commands include `/set_delivery_fee` and `/add_zone` in the kitchen group.
+
+### Callback authorization
+
+`authorize_callback(callback, restaurant, role)` in `bot.py` is the single identity check for every order/payment callback on both the shared bot and the delivery bots. The tenant is resolved from the order/payment row referenced by the callback id (then its `restaurant_id`); it is never taken from the callback text or the receiving chat. A denial answers `Not authorised` with an alert, logs a WARNING with user id, chat id and callback prefix (no secrets), and changes nothing. Roles:
+
+| Role | Callbacks | Allowed when |
+|---|---|---|
+| `kitchen` | `preparing_`, `ready_`, `dispatch_`, `confirm_pay_`, `reject_pay_`, `orderpick_` (plus any similar order-status action) | `callback.message.chat.id == restaurants.kitchen_chat_id` or `callback.from_user.id == restaurants.manager_telegram_id` |
+| `manager` | `psaccept_`, `psmrefund_`, `psrefund_` (money/refund actions) | `callback.from_user.id == restaurants.manager_telegram_id`; for a manager-less restaurant, the kitchen chat is allowed instead and a WARNING is logged |
+| `rider` | `delivered_` | `callback.message.chat.id == restaurants.dispatch_group_id` |
+| `customer` | `pcheck_`, `tcx_`, `tcy_`, `reorder_` (order-tied cart/payment/cancellation callbacks) | `callback.from_user.id == orders.telegram_user_id` |
+
+Callbacks without an order or payment reference are deliberately untouched: customer browsing/cart/payment-choice callbacks (`order_type_*`, `address_*`, `main_menu`, `cat_`, `item_`, `qty_`, `custom_`, `view_cart`, `clear_cart`, `confirm_order`, `zone_`, `mod_*`, `modqty_*`, `tcn`, `pay_*`) and staff menu controls (`rsi_`, `kmc_`, `kmt_`, `kmb_`, `kmadm_`, `toggle_mod_opt:`, `noop`). The `late-payment Refund/Dismiss` and stock-conflict `Fulfil anyway`/`Full refund` buttons described in the security brief are not present in this checkout; if added, money actions belong to `manager` and fulfilment actions to `kitchen`.
 
 ## WhatsApp functionality (implemented)
 
@@ -231,6 +244,8 @@ The old standalone `boted.py` and helper scripts mention `BOT_TOKEN` and `KITCHE
 ## Hardening operations
 
 - `http_clients.py` owns three process-wide `httpx.AsyncClient` instances: Meta Graph, Paystack, and n8n. They are created in `main.on_startup()` and closed in `main.on_shutdown()`, with connect/read/write/pool timeouts of 5/15/10/5 seconds and bounded connection pools. Meta media downloads and PDF uploads use a longer per-request timeout. Tests can inject fakes with `set_meta_client()`, `set_paystack_client()` and `set_n8n_client()`; the n8n heartbeat uses a 5-second total timeout and is best-effort. `call_with_retry_after()` in `bot.py` is the shared Telegram flood-control helper for kitchen tickets, the kitchen board send/edit, and rush alerts: it waits the requested `retry_after` (capped at 10 seconds), retries once, then logs and continues without changing board behaviour otherwise.
+- All HTML pages served by `main.py` (`/paystack/callback` and the `/t/{public_code}` landing responses) send `Content-Security-Policy` (`default-src 'none'; style-src 'unsafe-inline'`, with `img-src https: data:; base-uri 'none'; form-action 'none'` added on landing pages for tenant logos), `X-Content-Type-Options: nosniff` and `Referrer-Policy: no-referrer`. The Paystack callback escapes `reference`/`trxref` before display.
+- `tg_escape()` in `bot.py` is the single `html.escape` wrapper for user-supplied data interpolated into Telegram HTML messages: customer names/contacts, delivery addresses, notes and instructions, item and modifier names, category and restaurant names, zone names and bank details. Formatting tags are written by the caller; button labels remain plain text.
 - `prune_whatsapp_processed_messages()` runs daily at 03:30 WAT. It selects 1,000 rows at a time where `processed_at` (the timestamp column from migration 011) is older than 30 days, deletes them in chunks of 100 to stay within PostgREST URL limits, caps a run at 20,000 rows, and logs the number removed.
 - Migration 018 (`018_Add_Performance_Indexes.sql`) is additive and idempotent: only non-unique `CREATE INDEX IF NOT EXISTS` statements for the hot lookup predicates in the audit. It adds no data changes and does not use `CONCURRENTLY`.
 

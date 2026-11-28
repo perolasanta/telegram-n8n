@@ -13,6 +13,7 @@ from bot import (
     send_restock_alert,
     notify_order_customer,
     send_order_receipt,
+    tg_escape,
     is_subscription_active,
     cancel_pending_order,
 )
@@ -150,9 +151,19 @@ def authorize_admin(request: Request):
     return JSONResponse({"ok": False, "error": "unauthorized"}, status_code=401)
 
 
+# Applied to every HTML page this service serves. The landing pages keep their
+# https:/data: image source so tenant logos still render.
+SECURITY_HEADERS = {
+    "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'",
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "no-referrer",
+}
+
 LANDING_HEADERS = {
     "Cache-Control": "no-store",
     "Content-Security-Policy": "default-src 'none'; img-src https: data:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'",
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "no-referrer",
 }
 
 
@@ -590,7 +601,8 @@ async def whatsapp_webhook(request: Request):
 
 @app.get("/paystack/callback")
 async def paystack_browser_callback(request: Request):
-    reference = request.query_params.get("reference") or request.query_params.get("trxref")
+    raw_reference = request.query_params.get("reference") or request.query_params.get("trxref") or ""
+    reference = html.escape(raw_reference, quote=True)
     return HTMLResponse(
         f"""
         <html><body style="font-family:sans-serif;text-align:center;padding:40px">
@@ -599,7 +611,8 @@ async def paystack_browser_callback(request: Request):
             <p>You can close this tab and return to the chat where you placed
                your order. Your payment is being confirmed there.</p>
         </body></html>
-        """
+        """,
+        headers=SECURITY_HEADERS,
     )
 
 
@@ -608,44 +621,55 @@ async def paystack_webhook(request: Request):
     body = await request.body()
     signature = request.headers.get("x-paystack-signature", "")
     if not PAYSTACK_SECRET_KEY:
-        return {"status": "paystack not configured"}
+        logger.warning("Paystack webhook received but PAYSTACK_SECRET_KEY is unset")
+        return JSONResponse({"status": "paystack not configured"}, status_code=401)
 
     expected_signature = hmac.new(
         PAYSTACK_SECRET_KEY.encode(), body, hashlib.sha512
     ).hexdigest()
 
-    if not hmac.compare_digest(signature, expected_signature):
+    if not signature or not hmac.compare_digest(signature, expected_signature):
         logger.warning("Invalid Paystack webhook signature")
-        return {"status": "invalid signature"}
+        return JSONResponse({"status": "invalid signature"}, status_code=401)
 
-    event = json.loads(body)
-    if event.get("event") == "bank.transfer.rejected":
-        data = event.get("data") if isinstance(event.get("data"), dict) else {}
-        reference = data.get("reference")
+    try:
+        event = json.loads(body)
+    except (ValueError, UnicodeDecodeError):
+        logger.warning("Paystack webhook body was not valid JSON")
+        return JSONResponse({"status": "invalid json"}, status_code=400)
+    if not isinstance(event, dict):
+        return JSONResponse({"status": "invalid json"}, status_code=400)
+
+    event_data = event.get("data") if isinstance(event.get("data"), dict) else {}
+    reference = event_data.get("reference")
+
+    try:
+        if event.get("event") == "bank.transfer.rejected":
+            if not reference:
+                return {"status": "missing reference"}
+            payment = supabase.table("payments").select("order_id, restaurant_id").eq("paystack_reference", reference).execute()
+            if not payment.data:
+                logger.info("Ignoring unknown rejected Paystack transfer reference=%s", reference)
+                return {"status": "ignored"}
+            row = payment.data[0]
+            supabase.table("payments").update({"status": "rejected"}).eq("order_id", row.get("order_id")).eq("restaurant_id", row.get("restaurant_id")).eq("status", "pending").execute()
+            order = supabase.table("orders").select("telegram_user_id, customer_contact, order_channel, restaurant_id").eq("id", row.get("order_id")).eq("restaurant_id", row.get("restaurant_id")).execute()
+            if order.data:
+                channel = order.data[0].get("order_channel")
+                target_bot = await get_bot_for_order(order.data[0])
+                await notify_order_customer(target_bot, order.data[0], f"Your transfer was rejected, most commonly because the amount was wrong. Please check the amount or contact the restaurant. {transfer_customer_wording(channel, 'restart')}")
+            logger.info("Rejected Paystack transfer reference=%s", reference)
+            return {"status": "ok"}
+        if event.get("event") != "charge.success":
+            return {"status": "ignored"}
         if not reference:
             return {"status": "missing reference"}
-        payment = supabase.table("payments").select("order_id, restaurant_id").eq("paystack_reference", reference).execute()
-        if not payment.data:
-            logger.info("Ignoring unknown rejected Paystack transfer reference=%s", reference)
-            return {"status": "ignored"}
-        row = payment.data[0]
-        supabase.table("payments").update({"status": "rejected"}).eq("order_id", row.get("order_id")).eq("restaurant_id", row.get("restaurant_id")).eq("status", "pending").execute()
-        order = supabase.table("orders").select("telegram_user_id, customer_contact, order_channel, restaurant_id").eq("id", row.get("order_id")).eq("restaurant_id", row.get("restaurant_id")).execute()
-        if order.data:
-            channel = order.data[0].get("order_channel")
-            target_bot = await get_bot_for_order(order.data[0])
-            await notify_order_customer(target_bot, order.data[0], f"Your transfer was rejected, most commonly because the amount was wrong. Please check the amount or contact the restaurant. {transfer_customer_wording(channel, 'restart')}")
-        logger.info("Rejected Paystack transfer reference=%s", reference)
-        return {"status": "ok"}
-    if event.get("event") != "charge.success":
-        return {"status": "ignored"}
-
-    data = event.get("data", {})
-    order_id = data.get("reference")
-    if not order_id:
-        return {"status": "missing reference"}
-
-    return await confirm_paystack_payment(order_id, "webhook", data)
+        return await confirm_paystack_payment(reference, "webhook", event_data)
+    except Exception as exc:
+        # 500 makes Paystack retry. Confirmation is idempotent; log the safe
+        # reference only, never provider bodies or credentials.
+        logger.error("Paystack webhook confirmation failed reference=%s: %s", reference, exc, exc_info=True)
+        return JSONResponse({"status": "error"}, status_code=500)
 
 
 async def confirm_paystack_payment(reference: str, source: str, webhook_data: dict | None = None):
@@ -707,18 +731,18 @@ async def confirm_paystack_payment(reference: str, source: str, webhook_data: di
             rail = "Instant transfer" if payment.get("channel") == "transfer" else "Card"
             items = ", ".join(f"{item.get('quantity') or 0} x {(item.get('menu_items') or {}).get('name', 'Item')}" for item in order_data.get("order_items") or []) or "No item details"
             if order_data.get("order_channel") == "whatsapp":
-                customer = " / ".join(filter(None, [order_data.get("customer_name"), order_data.get("customer_contact")])) or "unknown"
+                customer = tg_escape(" / ".join(filter(None, [order_data.get("customer_name"), order_data.get("customer_contact")])) or "unknown")
             else:
                 name = order_data.get("customer_name") or "Customer"
                 telegram_id = order_data.get("telegram_user_id")
-                customer = f'<a href="tg://user?id={telegram_id}">{html.escape(name)}</a>' if telegram_id else html.escape(name)
+                customer = f'<a href="tg://user?id={telegram_id}">{tg_escape(name)}</a>' if telegram_id else tg_escape(name)
             if target:
                 alert = (
                     f"⚠️ <b>Payment mismatch — #{order_id.replace('-', '')[:4].upper()}</b>\n"
                     f"{direction}: expected ₦{expected:,.2f}; received ₦{received:,.2f}; difference ₦{difference:,.2f}\n"
-                    f"Method: {rail} | Channel: {order_data.get('order_channel', 'unknown').title()}\n"
-                    f"Reference: <code>{html.escape(reference)}</code>\n"
-                    f"Items: {html.escape(items)}\nTotal: ₦{Decimal(str(order_data.get('total_amount') or 0)):,.2f}\n"
+                    f"Method: {tg_escape(rail)} | Channel: {tg_escape(order_data.get('order_channel', 'unknown')).title()}\n"
+                    f"Reference: <code>{tg_escape(reference)}</code>\n"
+                    f"Items: {tg_escape(items)}\nTotal: ₦{Decimal(str(order_data.get('total_amount') or 0)):,.2f}\n"
                     f"Customer: {customer}"
                 )
                 keyboard = InlineKeyboardMarkup(inline_keyboard=[[

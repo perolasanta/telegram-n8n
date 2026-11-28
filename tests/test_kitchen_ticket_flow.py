@@ -36,6 +36,12 @@ def order(**overrides):
         "dispatch_sent_at": None,
         "customer_name": "Ada",
         "total_amount": "2500",
+        "restaurants": {
+            "name": "Test Restaurant",
+            "kitchen_chat_id": -1001,
+            "manager_telegram_id": None,
+            "dispatch_group_id": None,
+        },
     }
     base.update(overrides)
     return base

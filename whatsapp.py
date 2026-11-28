@@ -37,6 +37,7 @@ from bot import (
     transfer_customer_wording,
     deduct_inventory_for_order,
     is_subscription_active,
+    tg_escape,
     send_order_to_kitchen,
     send_restock_alert,
     reverse_geocode,
@@ -301,20 +302,19 @@ def filter_same_composite_units(queue: list[dict], menu_item_id: str) -> tuple[l
 
 def build_stock_conflict_caption(data: dict, from_number: str, shortages: list[dict]) -> str:
     """Build an HTML-safe kitchen note for a paid cart with stock shortages."""
-    esc = lambda value: html.escape(str(value if value is not None else ""))
     lines = ["STOCK CONFLICT, needs manual resolution"]
-    lines.append(f"Customer: {esc(data.get('customer_name', 'Customer'))}")
-    lines.append(f"WhatsApp: {esc(from_number)}")
+    lines.append(f"Customer: {tg_escape(data.get('customer_name', 'Customer'))}")
+    lines.append(f"WhatsApp: {tg_escape(from_number)}")
     lines.append("Cart:")
     for item in (data.get("cart") or {}).values():
-        lines.append(f"• {esc(item.get('name', 'Item'))} × {esc(item.get('qty', 0))}")
+        lines.append(f"• {tg_escape(item.get('name', 'Item'))} × {tg_escape(item.get('qty', 0))}")
     total = f"{float(money(data.get('total_price'))):,.0f}"
-    lines.append(f"Total: ₦{esc(total)}")
+    lines.append(f"Total: ₦{tg_escape(total)}")
     lines.append("Shortages:")
     for shortage in shortages:
         lines.append(
-            f"• {esc(shortage.get('name', 'Item'))}: asked {esc(shortage.get('requested', 0))}, "
-            f"has {esc(shortage.get('available', 0))}"
+            f"• {tg_escape(shortage.get('name', 'Item'))}: asked {tg_escape(shortage.get('requested', 0))}, "
+            f"has {tg_escape(shortage.get('available', 0))}"
         )
     return "\n".join(lines)
 

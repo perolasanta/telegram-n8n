@@ -13,7 +13,7 @@ import asyncio
 import aiohttp
 import os
 import re
-from html import escape
+import html
 from supabase import Client, create_client
 from decimal import Decimal
 from dotenv import load_dotenv
@@ -60,6 +60,135 @@ dp.include_router(router)
 
 # Supabase client
 supabase: Client = create_client(SUPABASE_URL, SUPABASE_SERVICE_KEY)
+
+
+# ========== CALLBACK IDENTITY CHECKS ==========
+# One helper shared by the main bot and every restaurant delivery bot. The
+# tenant is always resolved from the order/payment the callback refers to;
+# neither the callback text nor the chat that received it selects the tenant.
+
+CALLBACK_ROLES = ("kitchen", "manager", "rider", "customer")
+
+
+def callback_prefix(data: str | None) -> str:
+    """Return just the leading callback_data prefix for safe log lines."""
+    match = re.match(r"^([A-Za-z]+[-_:]?)", str(data or ""))
+    return match.group(1) if match else ""
+
+
+def _same_identity(left, right) -> bool:
+    """Compare Telegram ids as strings so int/str storage differences are safe."""
+    return left is not None and right is not None and str(left) == str(right)
+
+
+def _callback_tenant(context) -> dict:
+    """Extract restaurant fields from an order context or a restaurant row."""
+    if not isinstance(context, dict):
+        return {}
+    embedded = context.get("restaurants")
+    if isinstance(embedded, list):
+        embedded = embedded[0] if embedded else {}
+    if isinstance(embedded, dict) and any(
+        key in embedded for key in ("kitchen_chat_id", "manager_telegram_id", "dispatch_group_id")
+    ):
+        return embedded
+    return context
+
+
+async def authorize_callback(callback: CallbackQuery, restaurant, role: str) -> bool:
+    """Authorize an order/payment callback by chat or user identity.
+
+    ``restaurant`` is the tenant context resolved from the ORDER or PAYMENT the
+    callback refers to: a restaurant id, an order row (with an embedded
+    ``restaurants`` object), or a restaurant row. For customer callbacks it must
+    carry ``telegram_user_id`` from that order. Nothing is trusted from the
+    callback text beyond the order/payment identifier used to load the row.
+
+    Returns True when allowed. On failure it answers with an alert, logs a
+    WARNING containing only the user id, chat id, prefix and role, and returns
+    False so the caller must change nothing.
+    """
+    prefix = callback_prefix(getattr(callback, "data", None))
+    user_id = getattr(getattr(callback, "from_user", None), "id", None)
+    chat_id = getattr(getattr(getattr(callback, "message", None), "chat", None), "id", None)
+
+    if role not in CALLBACK_ROLES:
+        allowed = False
+    elif role == "customer":
+        # The order owner is the only identity that matters; no tenant lookup
+        # is needed and no callback-supplied tenant data is trusted.
+        allowed = _same_identity(
+            user_id, restaurant.get("telegram_user_id") if isinstance(restaurant, dict) else None
+        )
+    else:
+        tenant = _callback_tenant(restaurant)
+        if not tenant and restaurant is not None:
+            restaurant_id = (
+                restaurant.get("restaurant_id") or restaurant.get("id")
+                if isinstance(restaurant, dict) else restaurant
+            )
+            if restaurant_id is not None:
+                result = supabase.table("restaurants").select(
+                    "id, kitchen_chat_id, manager_telegram_id, dispatch_group_id"
+                ).eq("id", restaurant_id).limit(1).execute()
+                tenant = result.data[0] if result.data else {}
+        manager_id = tenant.get("manager_telegram_id")
+        kitchen_chat_id = tenant.get("kitchen_chat_id")
+        dispatch_group_id = tenant.get("dispatch_group_id")
+
+        if role == "kitchen":
+            allowed = _same_identity(chat_id, kitchen_chat_id) or _same_identity(user_id, manager_id)
+        elif role == "manager":
+            if manager_id:
+                allowed = _same_identity(user_id, manager_id)
+            else:
+                # Manager-less tenants must not be locked out of refunds: the
+                # configured kitchen chat acts as manager, with a loud warning.
+                allowed = _same_identity(chat_id, kitchen_chat_id)
+                if allowed:
+                    logging.warning(
+                        "Manager callback allowed from kitchen chat for manager-less restaurant_id=%s prefix=%s user_id=%s chat_id=%s",
+                        tenant.get("id"), prefix, user_id, chat_id,
+                    )
+        elif role == "rider":
+            allowed = _same_identity(chat_id, dispatch_group_id)
+        else:
+            allowed = False
+
+    if allowed:
+        return True
+
+    try:
+        await callback.answer("Not authorised", show_alert=True)
+    except Exception:
+        logging.warning("Could not answer unauthorized callback prefix=%s", prefix, exc_info=True)
+    logging.warning(
+        "Unauthorized callback prefix=%s role=%s user_id=%s chat_id=%s restaurant_id=%s",
+        prefix, role, user_id, chat_id,
+        (restaurant.get("restaurant_id") or restaurant.get("id")) if isinstance(restaurant, dict) else restaurant,
+    )
+    return False
+
+
+async def _callback_order_context(order_id: str) -> dict | None:
+    """Load the order (and its tenant fields) referenced by a callback id."""
+    result = supabase.table("orders").select(
+        "id, restaurant_id, telegram_user_id, "
+        "restaurants(id, kitchen_chat_id, manager_telegram_id, dispatch_group_id)"
+    ).eq("id", order_id).limit(1).execute()
+    return result.data[0] if result.data else None
+
+
+async def _callback_payment_context(reference: str) -> dict | None:
+    """Resolve a Paystack payment reference to its order and tenant."""
+    payment = supabase.table("payments").select(
+        "order_id, restaurant_id"
+    ).eq("paystack_reference", reference).limit(1).execute()
+    if not payment.data:
+        return None
+    row = payment.data[0]
+    return await _callback_order_context(row.get("order_id"))
+
 
 # FSM States
 class OrderStates(StatesGroup):
@@ -123,7 +252,7 @@ async def start_delivery_session(message: types.Message, state: FSMContext,
             [InlineKeyboardButton(text="🏃 Pickup", callback_data="order_type_pickup")]
         ])
         await message.answer(
-            f"Welcome to {hbold(r['name'])}! 👋\n\n"
+            f"Welcome to <b>{tg_escape(r['name'])}</b>! 👋\n\n"
             f"How would you like to receive your order?",
             reply_markup=keyboard
         )
@@ -131,7 +260,7 @@ async def start_delivery_session(message: types.Message, state: FSMContext,
         # Delivery only — go straight to address
         await state.update_data(order_type="delivery")
         await message.answer(
-            f"Welcome to {hbold(r['name'])}! 🛵\n\n"
+            f"Welcome to <b>{tg_escape(r['name'])}</b>! 🛵\n\n"
             f"📍 <b>Enter your delivery address</b>\n\n"
             "Share your location (📎 → Location) or type it, e.g:\n"
             "<i>12 Adeola Street, Minna, Niger State</i>"
@@ -157,6 +286,16 @@ async def load_delivery_bots():
 
 
 # ========== HELPER FUNCTIONS ==========
+
+def tg_escape(value) -> str:
+    """Escape user-supplied data in Telegram messages rendered as HTML.
+
+    Formatting tags are written by the caller; only interpolated data goes
+    through this helper. ``quote=False`` keeps ordinary quotes readable in
+    customer-facing text while neutralising <, > and &.
+    """
+    return html.escape(str(value if value is not None else ""), quote=False)
+
 
 def format_delivery_coordinates(lat: float, lon: float) -> str:
     """Build a readable fallback address from shared coordinates."""
@@ -201,11 +340,12 @@ async def get_restaurant_by_kitchen_chat(chat_id: int):
 def format_inventory_line(item: dict) -> str:
     count = int(item.get("inventory_count") or 0)
     threshold = int(item.get("restock_threshold") or 0)
+    name = tg_escape(item["name"])
     if count <= 0:
-        return f"• {item['name']} — 0 portions (unavailable)"
+        return f"• {name} — 0 portions (unavailable)"
     if count <= threshold:
-        return f"• {item['name']} — {count} portions ⚠️ Low"
-    return f"• {item['name']} — {count} portions"
+        return f"• {name} — {count} portions ⚠️ Low"
+    return f"• {name} — {count} portions"
 
 
 async def get_tracked_inventory_items(restaurant_id: str):
@@ -371,7 +511,7 @@ def build_composite_cart_line(menu_item: dict, selections: dict) -> tuple[str, d
         "modifiers": selections,
         "menu_item_id": menu_item["id"],
     }
-    summary_text = f"{name} — {' + '.join(summary_parts)} — ₦{line_total:,.0f}"
+    summary_text = f"{tg_escape(name)} — {' + '.join(tg_escape(part) for part in summary_parts)} — ₦{line_total:,.0f}"
     return cart_key, line, summary_text
 
 
@@ -416,7 +556,7 @@ async def on_option_picked(callback: CallbackQuery, state: FSMContext):
 
         unit = option['unit_label'] or 'unit'
         await callback.message.edit_text(
-            f"How many {option['name']} ({unit})?",
+            f"How many {tg_escape(option['name'])} ({tg_escape(unit)})?",
             reply_markup=kb
         )
         return
@@ -568,7 +708,7 @@ async def handle_zone_selection(callback_query: types.CallbackQuery, state: FSMC
         delivery_zone_name=z["zone_name"]
     )
     await callback_query.message.answer(
-        f"✅ Zone selected: <b>{z['zone_name']}</b>\n"
+        f"✅ Zone selected: <b>{tg_escape(z['zone_name'])}</b>\n"
         f"🚚 Delivery fee: <b>₦{float(z['fee']):,.0f}</b>"
     )
     await show_menu_categories(callback_query.message, state)
@@ -617,7 +757,7 @@ async def send_restock_alert(bot: Bot, restaurant_id: str, kitchen_chat_id: int 
         count = int(item.get("inventory_count") or 0)
         threshold = int(item.get("restock_threshold") or 0)
         if count <= threshold:
-            lines.append(f"• {item['name']} — {count} portions remaining")
+            lines.append(f"• {tg_escape(item['name'])} — {count} portions remaining")
 
     if not lines:
         return
@@ -644,7 +784,7 @@ async def send_restock_alert(bot: Bot, restaurant_id: str, kitchen_chat_id: int 
         try:
             await bot.send_message(
                 int(manager_telegram_id),
-                f"⚠️ <b>Low Stock — {restaurant_name}</b>\n\n"
+                f"⚠️ <b>Low Stock — {tg_escape(restaurant_name)}</b>\n\n"
                 + "\n".join(lines)
                 + f"\n\n{manager_footer}"
             )
@@ -873,7 +1013,7 @@ def format_order_headline(order_type, table_number, payment_method, total, deliv
     elif order_type == "pickup":
         location_line = "🏃 PICKUP"
     else:
-        location_line = f"🪑 TABLE {escape(str(table_number or 'Unknown'))} · DINE-IN"
+        location_line = f"🪑 TABLE {tg_escape(str(table_number or 'Unknown'))} · DINE-IN"
 
     total_display = f"₦{Decimal(str(total or 0)):,.0f}"
     payment_lines = {
@@ -882,7 +1022,7 @@ def format_order_headline(order_type, table_number, payment_method, total, deliv
         "Bank Transfer": "🏦 BANK TRANSFER · VERIFY PROOF",
         "Paystack": "💳 PAID ONLINE (PAYSTACK)",
     }
-    payment_line = payment_lines.get(payment_method, escape(str(payment_method or "Unknown")).upper())
+    payment_line = payment_lines.get(payment_method, tg_escape(str(payment_method or "Unknown")).upper())
     return f"<b>{location_line}</b>", f"<b>{payment_line}</b>"
 
 
@@ -890,14 +1030,14 @@ def format_kitchen_item_line(name, qty, picks):
     """Format one escaped kitchen ticket item with its selected modifiers."""
     modifier_labels = []
     for modifier_name, modifier_qty in picks or []:
-        safe_modifier_name = escape(str(modifier_name))
+        safe_modifier_name = tg_escape(str(modifier_name))
         modifier_qty = int(modifier_qty or 1)
         modifier_labels.append(
             f"{safe_modifier_name} x{modifier_qty}" if modifier_qty > 1
             else safe_modifier_name
         )
     modifiers = f" ({', '.join(modifier_labels)})" if modifier_labels else ""
-    return f"• {escape(str(name))}{modifiers} × {qty}"
+    return f"• {tg_escape(str(name))}{modifiers} × {qty}"
 
 
 def parse_created_at(value: str) -> datetime:
@@ -1083,8 +1223,8 @@ KITCHEN_ORDER_SELECT = (
     "total_amount, delivery_fee, delivery_address, created_at, kitchen_message_id, "
     "kitchen_message_text, "
     "order_items(quantity, menu_items(name), order_item_modifiers(quantity, modifier_options(name))), "
-    "restaurant_tables(table_number), restaurants(name, kitchen_chat_id, "
-    "whatsapp_phone_number_id, whatsapp_access_token)"
+    "restaurant_tables(table_number), restaurants(name, kitchen_chat_id, manager_telegram_id, "
+    "dispatch_group_id, whatsapp_phone_number_id, whatsapp_access_token)"
 )
 
 
@@ -1123,11 +1263,11 @@ def format_kitchen_ticket_text(order: dict, heading: str | None = None) -> str:
     )
     header = heading or "🆕 <b>NEW ORDER"
     order_text = f"{header} #{order_short_id(order_id)}</b>\n"
-    order_text += f"🏪 {escape(restaurant_name)}\n"
+    order_text += f"🏪 {tg_escape(restaurant_name)}\n"
     order_text += "─────────────────\n"
     order_text += f"{location_line}\n{payment_line}\n"
     if order_type == "delivery":
-        order_text += f"📍 {escape(order.get('delivery_address') or 'No address provided')}\n"
+        order_text += f"📍 {tg_escape(order.get('delivery_address') or 'No address provided')}\n"
     order_text += "─────────────────\n"
 
     for item in order.get("order_items") or []:
@@ -1149,9 +1289,9 @@ def format_kitchen_ticket_text(order: dict, heading: str | None = None) -> str:
     order_text += f"\n⏱ {datetime.now(pytz.timezone('Africa/Lagos')).strftime('%I:%M %p').lstrip('0')}"
     if payment_method == "Bank Transfer":
         order_text += "\n⏳ Status: Pending Verification"
-    order_text += f"\n👤 Customer: {escape(customer_name)}"
+    order_text += f"\n👤 Customer: {tg_escape(customer_name)}"
     if order.get("customer_contact"):
-        order_text += f"\n📱 Contact: {escape(str(order.get('customer_contact')))}"
+        order_text += f"\n📱 Contact: {tg_escape(str(order.get('customer_contact')))}"
     return order_text
 
 
@@ -1239,7 +1379,7 @@ async def build_kitchen_order_board(restaurant_id: str) -> tuple[str, int]:
 
     rush_label = "  🔥 RUSH HOUR" if len(pending) > RUSH_HOUR_PENDING_THRESHOLD else ""
     board = [
-        f"📋 <b>LIVE ORDER BOARD — {escape(restaurant_name)}</b>{rush_label}",
+        f"📋 <b>LIVE ORDER BOARD — {tg_escape(restaurant_name)}</b>{rush_label}",
         f"Updated: {now.strftime('%I:%M %p').lstrip('0')}",
         "",
     ]
@@ -1267,10 +1407,10 @@ async def build_kitchen_order_board(restaurant_id: str) -> tuple[str, int]:
             if show_items:
                 items = summarize_order_items(order.get("order_items") or [])
                 board.append(
-                    f"#{short_id} — {escape(location)} — {escape(items)}{payment_note}"
+                    f"#{short_id} — {tg_escape(location)} — {tg_escape(items)}{payment_note}"
                 )
             else:
-                board.append(f"#{short_id} — {escape(location)}")
+                board.append(f"#{short_id} — {tg_escape(location)}")
 
         hidden_count = len(section_orders) - len(visible_orders)
         if hidden_count > 0:
@@ -1301,7 +1441,7 @@ async def send_rush_hour_alert_if_needed(bot: Bot, restaurant: dict, pending_cou
         sent = await call_with_retry_after(
             bot.send_message,
             int(manager_id),
-            f"⚠️ <b>{pending_count} orders pending at {escape(restaurant.get('name', 'Restaurant'))}.</b>\n"
+            f"⚠️ <b>{pending_count} orders pending at {tg_escape(restaurant.get('name', 'Restaurant'))}.</b>\n"
             "Kitchen may need support.",
         )
         if sent is _RETRY_AFTER_FAILED:
@@ -1537,7 +1677,7 @@ async def load_pending_reorder(message: types.Message, state: FSMContext):
     total = 0
     for item in pending_cart.values():
         item_total = item["price"] * item["qty"]
-        cart_text += f"• {item['qty']}x {item['name']} — ₦{item_total:,.0f}\n"
+        cart_text += f"• {item['qty']}x {tg_escape(item['name'])} — ₦{item_total:,.0f}\n"
         total += item_total
     cart_text += f"\n💰 Total: ₦{total:,.0f}"
 
@@ -1740,8 +1880,8 @@ async def handle_dine_in_order(message: types.Message, state: FSMContext, restau
     keyboard.row(InlineKeyboardButton(text="🛒 View Cart", callback_data="view_cart"))
     
     await message.answer(
-        f"Welcome to {hbold(restaurant_name)}!\n"
-        f"🪑 Dine-in - Table {hbold(table_number)}\n\n"
+        f"Welcome to <b>{tg_escape(restaurant_name)}</b>!\n"
+        f"🪑 Dine-in - Table <b>{tg_escape(table_number)}</b>\n\n"
         f"Choose a category:",
         reply_markup=keyboard.as_markup()
     )
@@ -1771,7 +1911,7 @@ async def handle_external_order(message: types.Message, state: FSMContext, resta
     ])
     
     await message.answer(
-        f"Welcome to {hbold(restaurant_name)}!\n\n"
+        f"Welcome to <b>{tg_escape(restaurant_name)}</b>!\n\n"
         f"How would you like to receive your order?",
         reply_markup=keyboard
     )
@@ -1833,7 +1973,7 @@ async def receive_location(message: types.Message, state: FSMContext):
     
     await message.answer(
         f"✅ Location received!\n\n"
-        f"📍 <b>{address}</b>\n\n"
+        f"📍 <b>{tg_escape(address)}</b>\n\n"
         f"Is this correct?",
         reply_markup=InlineKeyboardMarkup(inline_keyboard=[
             [InlineKeyboardButton(text="✅ Yes, correct", callback_data="address_confirmed")],
@@ -1853,7 +1993,7 @@ async def receive_address(message: types.Message, state: FSMContext):
         delivery_lat=None,
         delivery_lon=None
     )
-    await message.answer(f"✅ Delivery address saved:\n<b>{address}</b>\n\nNow let's see the menu!")
+    await message.answer(f"✅ Delivery address saved:\n<b>{tg_escape(address)}</b>\n\nNow let's see the menu!")
     await state.set_state(None)
     await proceed_after_address(message, state)
 
@@ -1894,7 +2034,7 @@ async def show_menu_categories(message: types.Message, state: FSMContext):
     keyboard.row(InlineKeyboardButton(text="🛒 View Cart", callback_data="view_cart"))
     
     await message.answer(
-        f"{restaurant_name}\nChoose a category:",
+        f"{tg_escape(restaurant_name)}\nChoose a category:",
         reply_markup=keyboard.as_markup()
     )   
     # ========== MENU NAVIGATION ==========
@@ -1923,7 +2063,7 @@ async def go_to_main_menu(callback_query: types.CallbackQuery, state: FSMContext
     keyboard.row(InlineKeyboardButton(text="🛒 View Cart", callback_data="view_cart"))
     
     await callback_query.message.answer(
-        f"{restaurant_name}\nChoose a category:",
+        f"{tg_escape(restaurant_name)}\nChoose a category:",
         reply_markup=keyboard.as_markup()
     )
     await callback_query.answer()
@@ -1976,7 +2116,7 @@ async def show_menu(callback_query: types.CallbackQuery, state: FSMContext):
     )
     
     await callback_query.message.answer(
-        f"{category_name}:\n\nSelect an item:",
+        f"{tg_escape(category_name)}:\n\nSelect an item:",
         reply_markup=keyboard.as_markup()
     )
     await callback_query.answer()
@@ -2022,7 +2162,7 @@ async def select_quantity(callback_query: types.CallbackQuery, state: FSMContext
     )
     
     await callback_query.message.answer(
-        f"Select quantity for {item.data[0]['name']}:",
+        f"Select quantity for {tg_escape(item.data[0]['name'])}:",
         reply_markup=keyboard.as_markup()
     )
     await callback_query.answer()
@@ -2063,7 +2203,7 @@ async def add_to_cart(callback_query: types.CallbackQuery, state: FSMContext):
     await state.update_data(cart=cart)
     
     await callback_query.message.answer(
-        f"✅ Added {quantity}x {item_data['name']} to cart!"
+        f"✅ Added {quantity}x {tg_escape(item_data['name'])} to cart!"
     )
     
     # Show main menu
@@ -2085,7 +2225,7 @@ async def ask_custom_quantity(callback_query: types.CallbackQuery, state: FSMCon
     await state.set_state(OrderStates.waiting_for_quantity)
     
     await callback_query.message.answer(
-        f"How many {item.data[0]['name']} would you like? 🔢\n"
+        f"How many {tg_escape(item.data[0]['name'])} would you like? 🔢\n"
         "Please enter a number:"
     )
     await callback_query.answer()
@@ -2133,7 +2273,7 @@ async def handle_custom_quantity(message: types.Message, state: FSMContext):
     
     await state.update_data(cart=cart)
     
-    await message.answer(f"✅ Added {quantity}x {item_data['name']} to cart!")
+    await message.answer(f"✅ Added {quantity}x {tg_escape(item_data['name'])} to cart!")
     
     # Clear waiting state
     await state.set_state(None)
@@ -2214,7 +2354,7 @@ async def add_delivery_zone(message: types.Message):
         "fee": fee,
         "is_active": True
     }).execute()
-    await message.answer(f"✅ Zone '{zone_name}' added — ₦{fee:,.0f}")
+    await message.answer(f"✅ Zone '{tg_escape(zone_name)}' added — ₦{fee:,.0f}")
 
 
 @dp.callback_query(F.data == "view_cart")
@@ -2237,7 +2377,7 @@ async def view_cart(callback_query: types.CallbackQuery, state: FSMContext):
         price = item["price"]
         item_total = price * qty
         
-        cart_text += f"• {qty}x {item['name']} - ₦{price:,.0f} = ₦{item_total:,.0f}\n"
+        cart_text += f"• {qty}x {tg_escape(item['name'])} - ₦{price:,.0f} = ₦{item_total:,.0f}\n"
         total_price += item_total
         total_items += qty
     
@@ -2305,7 +2445,7 @@ async def confirm_order(callback_query: types.CallbackQuery, state: FSMContext):
     summary = f"🛒 Order Summary\n\n"
     summary += f"Subtotal: ₦{subtotal:,.0f}\n"
     if delivery_fee > 0:
-        zone_label = f" ({zone_name})" if zone_name else ""
+        zone_label = f" ({tg_escape(zone_name)})" if zone_name else ""
         summary += f"🚚 Delivery fee{zone_label}: ₦{delivery_fee:,.0f}\n"
     summary += f"\n💰 <b>Total: ₦{total:,.0f}</b>\n\nSelect payment method:"
 
@@ -2374,7 +2514,7 @@ async def create_order_in_db(
     shortages = await validate_cart_inventory(cart, restaurant_id)
     if shortages:
         details = "; ".join(
-            f"{item['name']} has {item['available']} left, requested {item['requested']}"
+            f"{tg_escape(item['name'])} has {item['available']} left, requested {item['requested']}"
             for item in shortages
         )
         raise ValueError(f"Insufficient stock: {details}")
@@ -2482,11 +2622,11 @@ def build_kitchen_order_text(
         data.get("delivery_address"),
     )
     order_text = f"🆕 <b>NEW ORDER #{order_short_id(order_id)}</b>\n"
-    order_text += f"🏪 {escape(restaurant_name)}\n"
+    order_text += f"🏪 {tg_escape(restaurant_name)}\n"
     order_text += "─────────────────\n"
     order_text += f"{location_line}\n{payment_line}\n"
     if order_type == "delivery":
-        order_text += f"📍 {escape(data.get('delivery_address') or 'No address provided')}\n"
+        order_text += f"📍 {tg_escape(data.get('delivery_address') or 'No address provided')}\n"
         if delivery_lat is not None and delivery_lon is not None:
             order_text += f"🗺 {format_maps_link(float(delivery_lat), float(delivery_lon))}\n"
     order_text += "─────────────────\n"
@@ -2509,9 +2649,9 @@ def build_kitchen_order_text(
     order_text += f"\n⏱ {datetime.now(pytz.timezone('Africa/Lagos')).strftime('%I:%M %p').lstrip('0')}"
     if payment_method == "Bank Transfer":
         order_text += "\n⏳ Status: Pending Verification"
-    order_text += f"\n👤 Customer: {escape(customer_name)}"
+    order_text += f"\n👤 Customer: {tg_escape(customer_name)}"
     if customer_contact:
-        order_text += f"\n📱 Contact: {escape(customer_contact)}"
+        order_text += f"\n📱 Contact: {tg_escape(customer_contact)}"
     return order_text
 
 
@@ -2625,12 +2765,12 @@ async def send_order_to_kitchen(
 @dp.callback_query(F.data.startswith("dispatch_"))
 async def dispatch_to_rider_handler(callback_query: types.CallbackQuery, bot: Bot):
     """Kitchen sends a delivery order's details to the restaurant's dispatch group."""
-    await answer_callback_quietly(callback_query)
     order_id = callback_query.data.replace("dispatch_", "")
 
     order = supabase.table("orders").select(
         "id, order_status, restaurant_id, customer_name, customer_contact, delivery_address, delivery_lat, delivery_lon, "
-        "total_amount, order_type, dispatch_sent_at, restaurants(name, dispatch_group_id)"
+        "total_amount, order_type, dispatch_sent_at, "
+        "restaurants(name, kitchen_chat_id, manager_telegram_id, dispatch_group_id)"
     ).eq("id", order_id).execute()
 
     if not order.data:
@@ -2638,6 +2778,9 @@ async def dispatch_to_rider_handler(callback_query: types.CallbackQuery, bot: Bo
         return
 
     order_data = order.data[0]
+    if not await authorize_callback(callback_query, order_data, "kitchen"):
+        return
+    await answer_callback_quietly(callback_query)
     if order_data.get("order_status") == "cancelled":
         await answer_callback_quietly(callback_query, "This order was cancelled.", show_alert=True)
         return
@@ -2657,12 +2800,12 @@ async def dispatch_to_rider_handler(callback_query: types.CallbackQuery, bot: Bo
 
     lines = [
         f"🛵 <b>DISPATCH  #{order_short_id(order_id)}</b>",
-        f"🏪 {escape(restaurant.get('name', 'Restaurant'))}",
-        f"👤 {escape(order_data.get('customer_name') or 'Customer')}",
+        f"🏪 {tg_escape(restaurant.get('name', 'Restaurant'))}",
+        f"👤 {tg_escape(order_data.get('customer_name') or 'Customer')}",
     ]
     if order_data.get("customer_contact"):
-        lines.append(f"📱 {escape(str(order_data['customer_contact']))}")
-    lines.append(f"📍 {escape(order_data.get('delivery_address') or 'No address provided')}")
+        lines.append(f"📱 {tg_escape(str(order_data['customer_contact']))}")
+    lines.append(f"📍 {tg_escape(order_data.get('delivery_address') or 'No address provided')}")
     lat, lon = order_data.get("delivery_lat"), order_data.get("delivery_lon")
     if lat is not None and lon is not None:
         lines.append(f"🗺 {format_maps_link(float(lat), float(lon))}")
@@ -2699,17 +2842,19 @@ async def dispatch_to_rider_handler(callback_query: types.CallbackQuery, bot: Bo
 @dp.callback_query(F.data.startswith("delivered_"))
 async def rider_marked_delivered_handler(callback_query: types.CallbackQuery, bot: Bot):
     """Rider confirms delivery from the dispatch group, closing the order loop."""
-    await answer_callback_quietly(callback_query)
     order_id = callback_query.data.replace("delivered_", "")
 
     order = supabase.table("orders").select(
         "id, telegram_user_id, customer_name, customer_contact, order_channel, restaurant_id, "
-        "restaurants(whatsapp_phone_number_id, whatsapp_access_token)"
+        "restaurants(whatsapp_phone_number_id, whatsapp_access_token, kitchen_chat_id, manager_telegram_id, dispatch_group_id)"
     ).eq("id", order_id).execute()
     if not order.data:
         await answer_callback_quietly(callback_query, "Order not found.", show_alert=True)
         return
     order_data = order.data[0]
+    if not await authorize_callback(callback_query, order_data, "rider"):
+        return
+    await answer_callback_quietly(callback_query)
     delivered = supabase.table("orders").update({"order_status": "delivered"}).eq("id", order_id).eq(
         "restaurant_id", order_data["restaurant_id"]).eq("order_status", "ready").select("id").execute()
     if not delivered.data:
@@ -2720,7 +2865,7 @@ async def rider_marked_delivered_handler(callback_query: types.CallbackQuery, bo
     try:
         await notify_order_customer(
             bot, order_data,
-            f"✅ Hi {order_data.get('customer_name', 'there')}, your order #{order_short_id(order_id)} has been delivered. Enjoy your meal!",
+            f"✅ Hi {tg_escape(order_data.get('customer_name', 'there'))}, your order #{order_short_id(order_id)} has been delivered. Enjoy your meal!",
         )
     except ValueError:
         logging.warning("Could not notify customer of delivery for order %s (missing contact details)", order_id)
@@ -3018,7 +3163,7 @@ async def payment_instant_transfer(callback_query: types.CallbackQuery, state: F
         ]])
         try:
             await callback_query.message.answer(
-                f"Bank: {details['bank_name']}\nAccount name: {details['account_name']}\nAccount number:\n{details['account_number']}\n"
+                f"Bank: {tg_escape(details['bank_name'])}\nAccount name: {tg_escape(details['account_name'])}\nAccount number:\n{tg_escape(details['account_number'])}\n"
                 f"Amount: ₦{amount:,.0f}\nExpires: {expires} WAT\n\n"
                 f"Transfer the exact amount. Your order is confirmed automatically once payment arrives. {transfer_customer_wording('telegram')}",
                 reply_markup=keyboard,
@@ -3036,12 +3181,17 @@ async def payment_instant_transfer(callback_query: types.CallbackQuery, state: F
 @dp.callback_query(F.data.startswith("pcheck_"))
 async def check_instant_transfer(callback_query: types.CallbackQuery):
     reference = (callback_query.data or "")[7:]
-    owned_order = supabase.table("orders").select("id, restaurant_id").eq("id", reference).eq(
-        "telegram_user_id", callback_query.from_user.id
-    ).eq("order_channel", "telegram").execute()
+    # Resolve the order first; authorize_callback compares its owner with the
+    # caller, so the identity check has one home and cannot be bypassed by a
+    # caller-supplied tenant.
+    owned_order = supabase.table("orders").select(
+        "id, restaurant_id, telegram_user_id"
+    ).eq("id", reference).eq("order_channel", "telegram").execute()
     owned = owned_order.data[0] if owned_order.data else None
     if not owned:
         await callback_query.answer("We couldn't find this transfer.", show_alert=True)
+        return
+    if not await authorize_callback(callback_query, owned, "customer"):
         return
     payment = supabase.table("payments").select("order_id, restaurant_id, status, account_name, account_number, bank_name, amount, expires_at").eq(
         "paystack_reference", reference
@@ -3079,6 +3229,9 @@ async def check_instant_transfer(callback_query: types.CallbackQuery):
 async def accept_paystack_mismatch(callback_query: types.CallbackQuery):
     """Manager/kitchen accepts a claimed Paystack amount mismatch exactly once."""
     reference = (callback_query.data or "")[9:]
+    context = await _callback_payment_context(reference)
+    if not await authorize_callback(callback_query, context, "manager"):
+        return
     try:
         await callback_query.message.edit_reply_markup(reply_markup=None)
     except TelegramBadRequest:
@@ -3096,6 +3249,13 @@ async def refund_paystack_mismatch(callback_query: types.CallbackQuery):
     """Refund the actual Paystack receipt after atomically claiming its review."""
     payload = (callback_query.data or "")[10:]
     reference, _, received_kobo = payload.rpartition("_")
+    payment_result = supabase.table("payments").select(
+        "order_id, restaurant_id, status, orders(telegram_user_id, customer_contact, order_channel)"
+    ).eq("paystack_reference", reference).execute()
+    payment = payment_result.data[0] if payment_result.data else None
+    context = await _callback_payment_context(reference)
+    if not await authorize_callback(callback_query, context, "manager"):
+        return
     try:
         received_amount = Decimal(received_kobo) / 100
     except Exception:
@@ -3105,10 +3265,6 @@ async def refund_paystack_mismatch(callback_query: types.CallbackQuery):
         await callback_query.message.edit_reply_markup(reply_markup=None)
     except TelegramBadRequest:
         pass
-    payment_result = supabase.table("payments").select(
-        "order_id, restaurant_id, status, orders(telegram_user_id, customer_contact, order_channel)"
-    ).eq("paystack_reference", reference).execute()
-    payment = payment_result.data[0] if payment_result.data else None
     if not payment or payment.get("status") != "needs_review":
         await callback_query.answer("This review was already handled.", show_alert=True)
         return
@@ -3131,8 +3287,11 @@ async def refund_paystack_mismatch(callback_query: types.CallbackQuery):
 
 @dp.callback_query(F.data.startswith("psrefund_"))
 async def refund_late_paystack_payment(callback_query: types.CallbackQuery):
-    """Kitchen-only buttons may use this short reference callback; helper is idempotent."""
+    """Late-payment refund (manager); helper is idempotent."""
     reference = (callback_query.data or "")[9:]
+    context = await _callback_payment_context(reference)
+    if not await authorize_callback(callback_query, context, "manager"):
+        return
     from main import refund_paystack_payment
     result = await refund_paystack_payment(reference)
     if result.get("status") == "ok":
@@ -3178,9 +3337,9 @@ async def payment_bank(callback_query: types.CallbackQuery, state: FSMContext):
         f"🏦 <b>Bank Transfer Details</b>\n\n"
         f"💰 Amount: ₦{total_price:,.0f}\n\n"
         f"<b>Account Details:</b>\n"
-        f"Bank: {restaurant_info['bank_name']}\n"
-        f"Account Number: {restaurant_info['account_number']}\n"
-        f"Account Name: {restaurant_info['account_name']}\n\n"
+        f"Bank: {tg_escape(restaurant_info['bank_name'])}\n"
+        f"Account Number: {tg_escape(restaurant_info['account_number'])}\n"
+        f"Account Name: {tg_escape(restaurant_info['account_name'])}\n\n"
         "📸 After paying, send a photo of your transfer receipt in this chat. "
         "The restaurant will confirm it manually, which can take a few minutes."
     )
@@ -3480,13 +3639,15 @@ def find_orders_by_short_id(restaurant_id: str, token: str, scan_limit: int = 50
 @dp.callback_query(F.data.startswith("confirm_pay_"))
 async def confirm_payment_handler(callback_query: types.CallbackQuery, bot: Bot):
     """Kitchen confirms payment for bank transfer"""
-    await answer_callback_quietly(callback_query)
     order_id = callback_query.data.replace("confirm_pay_", "")
 
     order = fetch_kitchen_order(order_id)
     if not order:
         await answer_callback_quietly(callback_query, "Order not found.", show_alert=True)
         return
+    if not await authorize_callback(callback_query, order, "kitchen"):
+        return
+    await answer_callback_quietly(callback_query)
     restaurant_id = order.get("restaurant_id")
 
     # Update payment status in payments table
@@ -3531,13 +3692,15 @@ async def confirm_payment_handler(callback_query: types.CallbackQuery, bot: Bot)
 @dp.callback_query(F.data.startswith("reject_pay_"))
 async def reject_payment_handler(callback_query: types.CallbackQuery, bot: Bot):
     """Kitchen rejects payment"""
-    await answer_callback_quietly(callback_query)
     order_id = callback_query.data.replace("reject_pay_", "")
 
     order = fetch_kitchen_order(order_id)
     if not order:
         await answer_callback_quietly(callback_query, "Order not found.", show_alert=True)
         return
+    if not await authorize_callback(callback_query, order, "kitchen"):
+        return
+    await answer_callback_quietly(callback_query)
     restaurant_id = order.get("restaurant_id")
 
     # Update payment status
@@ -3576,13 +3739,15 @@ async def reject_payment_handler(callback_query: types.CallbackQuery, bot: Bot):
 
 @dp.callback_query(F.data.startswith("preparing_"))
 async def handle_preparing(callback_query: types.CallbackQuery, bot: Bot):
-    await answer_callback_quietly(callback_query)
     order_id = callback_query.data.replace("preparing_", "")
 
     order = fetch_kitchen_order(order_id)
     if not order:
         await answer_callback_quietly(callback_query, "Order not found.", show_alert=True)
         return
+    if not await authorize_callback(callback_query, order, "kitchen"):
+        return
+    await answer_callback_quietly(callback_query)
     restaurant_id = order.get("restaurant_id")
     status = order.get("order_status")
 
@@ -3637,13 +3802,15 @@ async def handle_preparing(callback_query: types.CallbackQuery, bot: Bot):
 
 async def handle_ready(callback_query: CallbackQuery, bot: Bot):
     """Kitchen marks order as ready"""
-    await answer_callback_quietly(callback_query)
     order_id = callback_query.data.replace("ready_", "")
 
     order = fetch_kitchen_order(order_id)
     if not order:
         await answer_callback_quietly(callback_query, "Order not found.", show_alert=True)
         return
+    if not await authorize_callback(callback_query, order, "kitchen"):
+        return
+    await answer_callback_quietly(callback_query)
     restaurant_id = order.get("restaurant_id")
     status = order.get("order_status")
 
@@ -3675,7 +3842,7 @@ async def handle_ready(callback_query: CallbackQuery, bot: Bot):
         return
 
     order["order_status"] = "ready"
-    customer_name = order.get("customer_name") or "Customer"
+    customer_name = tg_escape(order.get("customer_name") or "Customer")
     order_type = order.get("order_type", "dine_in")
 
     if order_type == "dine_in":
@@ -3742,8 +3909,8 @@ async def order_history(message: types.Message, state: FSMContext):
         date = datetime.fromisoformat(order["created_at"].replace('Z', '+00:00'))
         date_str = date.strftime("%d %b %Y, %I:%M %p")
         total = float(order["total_amount"])
-        restaurant = order["restaurants"]["name"] if order.get("restaurants") else "Unknown"
-        table = order["restaurant_tables"]["table_number"] if order.get("restaurant_tables") else "—"
+        restaurant = tg_escape(order["restaurants"]["name"]) if order.get("restaurants") else "Unknown"
+        table = tg_escape(order["restaurant_tables"]["table_number"]) if order.get("restaurant_tables") else "—"
 
         raw_status = order.get("order_status", "pending")
         raw_payment = order.get("payment_status", "pending")
@@ -3756,7 +3923,7 @@ async def order_history(message: types.Message, state: FSMContext):
         for oi in order.get("order_items", []):
             mi = oi.get("menu_items")
             if mi:
-                items_text += f"   • {oi['quantity']}x {mi['name']} — ₦{float(mi['price']):,.0f}\n"
+                items_text += f"   • {oi['quantity']}x {tg_escape(mi['name'])} — ₦{float(mi['price']):,.0f}\n"
 
         text = (
             f"{status_emoji} <b>Order #{short_id}</b>\n"
@@ -3815,6 +3982,8 @@ async def begin_telegram_order_cancellation(callback_query: types.CallbackQuery)
         "telegram_user_id", callback_query.from_user.id
     ).eq("order_channel", "telegram").execute()
     order = result.data[0] if result.data else {}
+    if not await authorize_callback(callback_query, order, "customer"):
+        return
     if not order or not can_self_cancel(order):
         await callback_query.answer("This order can no longer be cancelled.", show_alert=True)
         return
@@ -3839,6 +4008,13 @@ async def abort_telegram_order_cancellation(callback_query: types.CallbackQuery)
 async def confirm_telegram_order_cancellation(callback_query: types.CallbackQuery, bot: Bot):
     order_id = callback_query.data[len("tcy_"):]
     user_id = callback_query.from_user.id
+    owned = supabase.table("orders").select(
+        "id, restaurant_id, telegram_user_id"
+    ).eq("id", order_id).limit(1).execute()
+    if not await authorize_callback(
+        callback_query, owned.data[0] if owned.data else {}, "customer"
+    ):
+        return
     outcome = await cancel_pending_order(bot, order_id, telegram_user_id=user_id)
     messages = {
         "cancelled": f"Your order #{order_id[:8]} has been cancelled.",
@@ -3872,6 +4048,8 @@ async def handle_reorder(callback_query: types.CallbackQuery, state: FSMContext)
         return
 
     order_data = order.data[0]
+    if not await authorize_callback(callback_query, order_data, "customer"):
+        return
     reorder_restaurant_id = order_data["restaurant_id"]
 
     # Rebuild cart, skip unavailable items
@@ -3927,10 +4105,10 @@ async def handle_reorder(callback_query: types.CallbackQuery, state: FSMContext)
         total = 0
         for item in new_cart.values():
             item_total = item["price"] * item["qty"]
-            cart_text += f"• {item['qty']}x {item['name']} — ₦{item_total:,.0f}\n"
+            cart_text += f"• {item['qty']}x {tg_escape(item['name'])} — ₦{item_total:,.0f}\n"
             total += item_total
         if skipped:
-            cart_text += f"\n⚠️ Unavailable (skipped): {', '.join(skipped)}"
+            cart_text += f"\n⚠️ Unavailable (skipped): {', '.join(tg_escape(name) for name in skipped)}"
 
         keyboard = InlineKeyboardMarkup(inline_keyboard=[
             [InlineKeyboardButton(text="🛒 View Cart", callback_data="view_cart")],
@@ -3956,11 +4134,11 @@ async def handle_reorder(callback_query: types.CallbackQuery, state: FSMContext)
         total = 0
         for item in new_cart.values():
             item_total = item["price"] * item["qty"]
-            cart_text += f"• {item['qty']}x {item['name']} — ₦{item_total:,.0f}\n"
+            cart_text += f"• {item['qty']}x {tg_escape(item['name'])} — ₦{item_total:,.0f}\n"
             total += item_total
         cart_text += f"\n💰 Total: ₦{total:,.0f}"
         if skipped:
-            cart_text += f"\n⚠️ Unavailable (skipped): {', '.join(skipped)}"
+            cart_text += f"\n⚠️ Unavailable (skipped): {', '.join(tg_escape(name) for name in skipped)}"
         
         order_type = order_data.get("order_type", "dine_in")
 
@@ -4115,7 +4293,7 @@ async def set_manager(message: types.Message):
         if result.data:
             await message.answer(
                 f"✅ Manager set successfully!\n"
-                f"Restaurant: {result.data[0]['name']}\n"
+                f"Restaurant: {tg_escape(result.data[0]['name'])}\n"
                 f"Manager Telegram ID: {manager_telegram_id}"
             )
         else:
@@ -4155,7 +4333,7 @@ async def kitchen_restock_management(message: types.Message, state: FSMContext):
     summary = "\n".join(format_inventory_line(item) for item in items)
     await state.clear()
     await message.answer(
-        f"📦 <b>{restaurant['name']} — Restock</b>\n\n"
+        f"📦 <b>{tg_escape(restaurant['name'])} — Restock</b>\n\n"
         f"{summary}\n\n"
         f"Select an item to add stock:",
         reply_markup=keyboard.as_markup()
@@ -4189,7 +4367,7 @@ async def kitchen_select_restock_item(callback_query: types.CallbackQuery, state
     await state.update_data(restock_item_id=item_data["id"], restock_item_name=item_data["name"])
     await state.set_state(OrderStates.waiting_for_restock_quantity)
     await callback_query.message.answer(
-        f"How many portions of {item_data['name']} should be added?\n"
+        f"How many portions of {tg_escape(item_data['name'])} should be added?\n"
         f"Current stock: {int(item_data.get('inventory_count') or 0)}"
     )
     await callback_query.answer()
@@ -4234,7 +4412,7 @@ async def handle_restock_quantity(message: types.Message, state: FSMContext):
 
     await state.clear()
     await message.answer(
-        f"✅ {item_name} restocked.\n"
+        f"✅ {tg_escape(item_name)} restocked.\n"
         f"Added: {quantity}\n"
         f"Current stock: {new_count}"
     )
@@ -4271,7 +4449,7 @@ async def kitchen_menu_management(message: types.Message):
     keyboard.adjust(2)
 
     await message.answer(
-        f"🍽️ <b>{restaurant_name} — Menu Management</b>\n\n"
+        f"🍽️ <b>{tg_escape(restaurant_name)} — Menu Management</b>\n\n"
         f"Select a category to manage items:",
         reply_markup=keyboard.as_markup()
     )
@@ -4333,7 +4511,7 @@ async def kitchen_show_category_items(callback_query: types.CallbackQuery):
     ))
 
     await callback_query.message.answer(
-        f"📋 <b>{category_name}</b>\n\n"
+        f"📋 <b>{tg_escape(category_name)}</b>\n\n"
         f"✅ = Available | ❌ = Unavailable\n"
         f"Tap an item to toggle:",
         reply_markup=keyboard.as_markup()
@@ -4379,7 +4557,7 @@ async def kitchen_toggle_item(callback_query: types.CallbackQuery):
         logging.exception("Catalog availability sync failed for menu_item_id=%s", item_data["id"])
 
     status_text = "✅ Available" if new_status else "❌ Unavailable"
-    await callback_query.answer(f"{item_data['name']} → {status_text}", show_alert=True)
+    await callback_query.answer(f"{tg_escape(item_data['name'])} → {status_text}", show_alert=True)
 
     # Refresh keyboard
     items = supabase.table("menu_items")\
@@ -4482,7 +4660,7 @@ async def on_toggle_modifier_option(callback: CallbackQuery):
     supabase.table("modifier_options").update({"is_available": new_status}).eq("id", option_id).execute()
 
     await callback.answer(
-        f"{current['name']} marked {'available' if new_status else 'out of stock'}"
+        f"{tg_escape(current['name'])} marked {'available' if new_status else 'out of stock'}"
     )
     # Refresh the admin view so the ✅/🚫 icon updates in place
     await show_composite_item_admin(callback, menu_item_id, short_cat)
@@ -4516,7 +4694,7 @@ async def kitchen_back_to_categories(callback_query: types.CallbackQuery):
     keyboard.adjust(2)
 
     await callback_query.message.answer(
-        f"🍽️ <b>{restaurant_data['name']} — Menu Management</b>\n\n"
+        f"🍽️ <b>{tg_escape(restaurant_data['name'])} — Menu Management</b>\n\n"
         f"Select a category to manage items:",
         reply_markup=keyboard.as_markup()
     )
@@ -4560,7 +4738,7 @@ async def set_pay_on_delivery(message: types.Message):
         return
     await message.answer(
         f"✅ Pay on delivery {'enabled' if enabled else 'disabled'} for "
-        f"{escape(str(result.data[0].get('name') or restaurant_id))}."
+        f"{tg_escape(str(result.data[0].get('name') or restaurant_id))}."
     )
 
 
@@ -4598,9 +4776,9 @@ async def set_restaurant_branding(message: types.Message):
     saved = result.data[0]
     saved_logo = saved.get("logo_url") or "none"
     await message.answer(
-        f"✅ Branding saved for {escape(str(saved.get('name') or restaurant_id))}.\n"
-        f"Color: {escape(str(saved.get('brand_color') or ''))}\n"
-        f"Logo: {escape(str(saved_logo))}"
+        f"✅ Branding saved for {tg_escape(str(saved.get('name') or restaurant_id))}.\n"
+        f"Color: {tg_escape(str(saved.get('brand_color') or ''))}\n"
+        f"Logo: {tg_escape(str(saved_logo))}"
     )
 
 
@@ -4647,11 +4825,11 @@ async def set_whatsapp_addon(message: types.Message):
 
     if enabled:
         await message.answer(
-            f"✅ WhatsApp add-on enabled for {escape(str(restaurant.data[0].get('name') or restaurant_id))} for {days} days."
+            f"✅ WhatsApp add-on enabled for {tg_escape(str(restaurant.data[0].get('name') or restaurant_id))} for {days} days."
         )
     else:
         await message.answer(
-            f"✅ WhatsApp add-on disabled for {escape(str(restaurant.data[0].get('name') or restaurant_id))}."
+            f"✅ WhatsApp add-on disabled for {tg_escape(str(restaurant.data[0].get('name') or restaurant_id))}."
         )
 
 # ========== TEST COMMANDS =============
@@ -4866,24 +5044,18 @@ async def kitchen_order_lookup(message: types.Message, bot: Bot):
 @dp.callback_query(F.data.startswith("orderpick_"))
 async def kitchen_order_pick(callback_query: types.CallbackQuery, bot: Bot):
     """Post the ticket chosen from an ambiguous /order result."""
-    await answer_callback_quietly(callback_query)
     order_id = callback_query.data[len("orderpick_"):]
-    user_id = callback_query.from_user.id if callback_query.from_user else None
-    restaurant = resolve_staff_restaurant(callback_query.message.chat.id, user_id)
-    if not restaurant:
-        await answer_callback_quietly(
-            callback_query, "Not available in this chat.", show_alert=True
-        )
-        return
-
-    order = fetch_kitchen_order(order_id, restaurant["id"])
+    order = fetch_kitchen_order(order_id)
     if not order or not filter_orders_visible_to_kitchen([order]):
         await answer_callback_quietly(callback_query, "Order not found.", show_alert=True)
         return
+    if not await authorize_callback(callback_query, order, "kitchen"):
+        return
+    await answer_callback_quietly(callback_query)
 
     sent = await send_fresh_kitchen_ticket(
         bot, order,
-        chat_id=restaurant.get("kitchen_chat_id") or callback_query.message.chat.id,
+        chat_id=(order.get("restaurants") or {}).get("kitchen_chat_id") or callback_query.message.chat.id,
         heading="🎫 <b>ORDER",
     )
     await answer_callback_quietly(
