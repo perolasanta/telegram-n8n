@@ -6,7 +6,7 @@ from aiogram.filters import CommandStart, Command, StateFilter
 from aiogram.utils.markdown import hbold 
 from aiogram.fsm.state import StatesGroup, State
 from aiogram.fsm.context import FSMContext
-from aiogram.exceptions import TelegramBadRequest
+from aiogram.exceptions import TelegramBadRequest, TelegramRetryAfter, TelegramNetworkError
 
 import logging
 import asyncio
@@ -785,6 +785,61 @@ def order_short_id(order_id: str) -> str:
     return order_id.replace("-", "")[:4].upper()
 
 
+# Payment states where a manual bank transfer still needs kitchen review.
+PENDING_PAYMENT_STATUSES = {"pending", "needs_review"}
+
+
+def build_kitchen_keyboard(order: dict, payment: dict | None = None):
+    """Build the kitchen ticket keyboard from the order's current database state.
+
+    ``payment`` is the matching row from ``payments`` when the caller has it;
+    otherwise ``orders.payment_status`` is authoritative. Callback ids are kept
+    exactly as before so existing tickets keep working.
+    """
+    if not order:
+        return None
+    order_id = order.get("id")
+    if not order_id:
+        return None
+
+    payment_method = order.get("payment_method")
+    payment_status = (payment or {}).get("status") or order.get("payment_status")
+    order_status = order.get("order_status") or "pending"
+    order_type = order.get("order_type") or "dine_in"
+
+    if payment_method == "Bank Transfer":
+        if payment_status in PENDING_PAYMENT_STATUSES:
+            return InlineKeyboardMarkup(inline_keyboard=[[
+                InlineKeyboardButton(text="✅ Confirm Payment", callback_data=f"confirm_pay_{order_id}"),
+                InlineKeyboardButton(text="❌ Reject Payment", callback_data=f"reject_pay_{order_id}"),
+            ]])
+        if payment_status == "rejected":
+            return None
+
+    if payment_method == "Paystack" and payment_status != "confirmed":
+        return None
+
+    if order_status in {"pending", "received"}:
+        return InlineKeyboardMarkup(inline_keyboard=[[
+            InlineKeyboardButton(text="🍳 Mark as Preparing", callback_data=f"preparing_{order_id}"),
+        ]])
+
+    if order_status == "preparing":
+        return InlineKeyboardMarkup(inline_keyboard=[[
+            InlineKeyboardButton(text="✅ Mark as Ready", callback_data=f"ready_{order_id}"),
+        ]])
+
+    if order_status == "ready":
+        if order_type == "delivery" and not order.get("dispatch_sent_at"):
+            return InlineKeyboardMarkup(inline_keyboard=[[
+                InlineKeyboardButton(text="🛵 Send to Rider", callback_data=f"dispatch_{order_id}"),
+            ]])
+        return None
+
+    # delivered, cancelled and unknown states carry no kitchen controls.
+    return None
+
+
 def can_self_cancel(order: dict) -> bool:
     return (
         order.get("order_status") == "pending"
@@ -1021,29 +1076,43 @@ async def create_paystack_payment_link(order_id: str, amount: float, email: str,
     return result["data"]["authorization_url"]
 
 
-async def send_order_to_kitchen_from_db(bot: Bot, order_id: str):
-    order_resp = supabase.table("orders")\
-        .select("*, order_items(quantity, menu_items(name), order_item_modifiers(quantity, modifier_options(name))), restaurant_tables(table_number), restaurants(name, kitchen_chat_id)")\
-        .eq("id", order_id).execute()
+KITCHEN_ORDER_SELECT = (
+    "id, restaurant_id, telegram_user_id, order_channel, order_type, order_status, "
+    "payment_method, payment_status, dispatch_sent_at, customer_name, customer_contact, "
+    "total_amount, delivery_fee, delivery_address, created_at, kitchen_message_id, "
+    "kitchen_message_text, "
+    "order_items(quantity, menu_items(name), order_item_modifiers(quantity, modifier_options(name))), "
+    "restaurant_tables(table_number), restaurants(name, kitchen_chat_id, "
+    "whatsapp_phone_number_id, whatsapp_access_token)"
+)
 
-    if not order_resp.data:
-        return
 
-    order = order_resp.data[0]
-    if not filter_orders_visible_to_kitchen([order]):
-        logging.warning("Blocked unconfirmed Paystack kitchen notification for order %s", order_id)
-        return
-    kitchen_chat_id = (order.get("restaurants") or {}).get("kitchen_chat_id")
+def fetch_kitchen_order(order_id: str, restaurant_id: str | None = None) -> dict | None:
+    """Fetch one kitchen ticket order, optionally scoped to its restaurant."""
+    query = supabase.table("orders").select(KITCHEN_ORDER_SELECT).eq("id", order_id)
+    if restaurant_id is not None:
+        query = query.eq("restaurant_id", restaurant_id)
+    response = query.limit(1).execute()
+    return response.data[0] if response.data else None
+
+
+def claim_order_status(order_id: str, restaurant_id: str, new_status: str, allowed_statuses) -> bool:
+    """Atomically move an order forward; never allow a backwards transition."""
+    response = supabase.table("orders").update({
+        "order_status": new_status,
+    }).eq("id", order_id).eq("restaurant_id", restaurant_id).in_(
+        "order_status", list(allowed_statuses)
+    ).select("id").execute()
+    return bool(response.data)
+
+
+def format_kitchen_ticket_text(order: dict, heading: str | None = None) -> str:
+    """Render the kitchen ticket body from a database order row."""
+    order_id = order.get("id")
     restaurant_name = (order.get("restaurants") or {}).get("name", "Restaurant")
     order_type = order.get("order_type", "dine_in")
     total_price = float(order.get("total_amount") or 0)
     payment_method = order.get("payment_method", "Unknown")
-
-    if not kitchen_chat_id:
-        print("⚠️ No kitchen_chat_id configured for this restaurant")
-        return
-
-    user_id = order.get("telegram_user_id")
     customer_name = order.get("customer_name") or "Customer"
 
     table = order.get("restaurant_tables") or {}
@@ -1051,7 +1120,8 @@ async def send_order_to_kitchen_from_db(bot: Bot, order_id: str):
         order_type, table.get("table_number"), payment_method, total_price,
         order.get("delivery_address"),
     )
-    order_text = f"🆕 <b>NEW ORDER #{order_short_id(order_id)}</b>\n"
+    header = heading or "🆕 <b>NEW ORDER"
+    order_text = f"{header} #{order_short_id(order_id)}</b>\n"
     order_text += f"🏪 {escape(restaurant_name)}\n"
     order_text += "─────────────────\n"
     order_text += f"{location_line}\n{payment_line}\n"
@@ -1081,20 +1151,58 @@ async def send_order_to_kitchen_from_db(bot: Bot, order_id: str):
     order_text += f"\n👤 Customer: {escape(customer_name)}"
     if order.get("customer_contact"):
         order_text += f"\n📱 Contact: {escape(str(order.get('customer_contact')))}"
+    return order_text
 
-    keyboard = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="🍳 Mark as Preparing", callback_data=f"preparing_{order_id}" )],
-        [InlineKeyboardButton(text="✅ Mark as Ready", callback_data=f"ready_{order_id}" )]
-    ])
-    print(f"DEBUG kitchen_chat_id={kitchen_chat_id!r} type={type(kitchen_chat_id)}")
+
+async def send_fresh_kitchen_ticket(
+    bot: Bot,
+    order: dict,
+    chat_id: int | str | None = None,
+    payment: dict | None = None,
+    heading: str | None = None,
+):
+    """Post a new kitchen ticket and remember it as the order's editable ticket."""
+    if not order or not filter_orders_visible_to_kitchen([order]):
+        return None
+    kitchen_chat_id = chat_id or (order.get("restaurants") or {}).get("kitchen_chat_id")
+    if not kitchen_chat_id:
+        logging.warning("Cannot post kitchen ticket for order %s: no kitchen chat", order.get("id"))
+        return None
+
+    order_text = format_kitchen_ticket_text(order, heading=heading)
+    keyboard = build_kitchen_keyboard(order, payment)
     try:
-        sent_message = await bot.send_message(kitchen_chat_id, text=order_text, reply_markup=keyboard)
+        sent_message = await bot.send_message(
+            kitchen_chat_id, text=order_text, reply_markup=keyboard
+        )
+    except Exception:
+        logging.exception("Failed to post kitchen ticket for order %s", order.get("id"))
+        return None
+
+    try:
         supabase.table("orders").update({
             "kitchen_message_id": sent_message.message_id,
             "kitchen_message_text": order_text,
-        }).eq("id", order_id).eq("restaurant_id", order.get("restaurant_id")).execute()
+        }).eq("id", order.get("id")).eq(
+            "restaurant_id", order.get("restaurant_id")
+        ).execute()
     except Exception:
-        logging.exception("Failed to save kitchen message details for order %s", order_id)
+        logging.exception("Failed to save kitchen message details for order %s", order.get("id"))
+    return sent_message
+
+
+async def send_order_to_kitchen_from_db(bot: Bot, order_id: str):
+    order = fetch_kitchen_order(order_id)
+    if not order:
+        return
+    if not filter_orders_visible_to_kitchen([order]):
+        logging.warning("Blocked unconfirmed Paystack kitchen notification for order %s", order_id)
+        return
+    if not (order.get("restaurants") or {}).get("kitchen_chat_id"):
+        print("⚠️ No kitchen_chat_id configured for this restaurant")
+        return
+
+    await send_fresh_kitchen_ticket(bot, order)
     await refresh_kitchen_order_board(bot, order.get("restaurant_id"))
 
 
@@ -2417,16 +2525,32 @@ async def send_order_to_kitchen(
     order_text = full_text[:1024] if payment_proof else full_text
     sent_text = order_text
 
+    # Derive controls from the persisted order state, not from the send path.
+    order_state = None
+    try:
+        state_response = supabase.table("orders").select(
+            "id, restaurant_id, order_type, order_status, payment_method, payment_status, dispatch_sent_at"
+        ).eq("id", order_id).eq("restaurant_id", restaurant_id).limit(1).execute()
+        order_state = state_response.data[0] if state_response.data else None
+    except Exception:
+        logging.exception("Failed to load order state for kitchen ticket %s", order_id)
+    if not order_state:
+        payment_method = data.get("payment_method", "Unknown")
+        order_state = {
+            "id": order_id,
+            "restaurant_id": restaurant_id,
+            "order_type": data.get("order_type", "dine_in"),
+            "order_status": "pending",
+            "payment_method": payment_method,
+            "payment_status": data.get("payment_status") or (
+                "pending" if payment_proof or payment_method == "Bank Transfer" else "confirmed"
+            ),
+        }
+    keyboard = build_kitchen_keyboard(order_state)
+
     # Send to kitchen
     if payment_proof:
         # Bank transfer - with payment proof
-        keyboard = InlineKeyboardMarkup(inline_keyboard=[
-            [
-                InlineKeyboardButton(text="✅ Confirm Payment", callback_data=f"confirm_pay_{order_id}"),
-                InlineKeyboardButton(text="❌ Reject Payment", callback_data=f"reject_pay_{order_id}")
-            ]
-        ])
-
         try:
             sent_message = await bot.send_photo(
                 kitchen_chat_id,
@@ -2452,11 +2576,6 @@ async def send_order_to_kitchen(
             )
     else:
         # Other payment methods
-        kitchen_buttons = [
-            [InlineKeyboardButton(text="🍳 Mark as Preparing", callback_data=f"preparing_{order_id}")],
-            [InlineKeyboardButton(text="✅ Mark as Ready", callback_data=f"ready_{order_id}")]
-        ]
-        keyboard = InlineKeyboardMarkup(inline_keyboard=kitchen_buttons)
         print(f"DEBUG kitchen_chat_id={kitchen_chat_id!r} type={type(kitchen_chat_id)}")
         sent_message = await bot.send_message(
             kitchen_chat_id,
@@ -2479,6 +2598,7 @@ async def send_order_to_kitchen(
 @dp.callback_query(F.data.startswith("dispatch_"))
 async def dispatch_to_rider_handler(callback_query: types.CallbackQuery, bot: Bot):
     """Kitchen sends a delivery order's details to the restaurant's dispatch group."""
+    await answer_callback_quietly(callback_query)
     order_id = callback_query.data.replace("dispatch_", "")
 
     order = supabase.table("orders").select(
@@ -2487,21 +2607,22 @@ async def dispatch_to_rider_handler(callback_query: types.CallbackQuery, bot: Bo
     ).eq("id", order_id).execute()
 
     if not order.data:
-        await callback_query.answer("Order not found.", show_alert=True)
+        await answer_callback_quietly(callback_query, "Order not found.", show_alert=True)
         return
 
     order_data = order.data[0]
     if order_data.get("order_status") == "cancelled":
-        await callback_query.answer("This order was cancelled.", show_alert=True)
+        await answer_callback_quietly(callback_query, "This order was cancelled.", show_alert=True)
         return
     if order_data.get("order_status") != "ready":
-        await callback_query.answer("Mark the order as Ready first.", show_alert=True)
+        await answer_callback_quietly(callback_query, "Mark the order as Ready first.", show_alert=True)
         return
     restaurant = order_data.get("restaurants") or {}
     dispatch_group_id = restaurant.get("dispatch_group_id")
 
     if not dispatch_group_id:
-        await callback_query.answer(
+        await answer_callback_quietly(
+            callback_query,
             "No dispatch group configured for this restaurant yet. Set restaurants.dispatch_group_id to enable this.",
             show_alert=True,
         )
@@ -2526,7 +2647,10 @@ async def dispatch_to_rider_handler(callback_query: types.CallbackQuery, bot: Bo
         "dispatch_sent_by": staff.username or str(staff.id),
     }).eq("id", order_id).eq("restaurant_id", order_data["restaurant_id"]).is_("dispatch_sent_at", "null").select("id").execute()
     if not claim.data:
-        await callback_query.answer("Already sent to rider", show_alert=True)
+        refreshed = fetch_kitchen_order(order_id, order_data["restaurant_id"])
+        if refreshed:
+            await edit_kitchen_ticket(bot, refreshed, callback_query.message)
+        await answer_callback_quietly(callback_query, "Already sent to rider", show_alert=True)
         return
 
     keyboard = InlineKeyboardMarkup(inline_keyboard=[
@@ -2537,20 +2661,18 @@ async def dispatch_to_rider_handler(callback_query: types.CallbackQuery, bot: Bo
     except Exception:
         supabase.table("orders").update({"dispatch_sent_at": None, "dispatch_sent_by": None}).eq(
             "id", order_id).eq("restaurant_id", order_data["restaurant_id"]).execute()
-        await callback_query.answer("Could not send to rider. Please try again.", show_alert=True)
+        await answer_callback_quietly(callback_query, "Could not send to rider. Please try again.", show_alert=True)
         return
-    try:
-        await callback_query.message.edit_reply_markup(reply_markup=None)
-    except TelegramBadRequest as exc:
-        if "message is not modified" not in str(exc).lower():
-            logging.warning("Could not remove dispatch button for order %s: %s", order_id, exc)
 
-    await callback_query.answer("Sent to dispatch ✅", show_alert=True)
+    refreshed = fetch_kitchen_order(order_id, order_data["restaurant_id"]) or order_data
+    await edit_kitchen_ticket(bot, refreshed, callback_query.message, reply_markup=build_kitchen_keyboard(refreshed))
+    await answer_callback_quietly(callback_query, "Sent to dispatch ✅", show_alert=True)
 
 
 @dp.callback_query(F.data.startswith("delivered_"))
 async def rider_marked_delivered_handler(callback_query: types.CallbackQuery, bot: Bot):
     """Rider confirms delivery from the dispatch group, closing the order loop."""
+    await answer_callback_quietly(callback_query)
     order_id = callback_query.data.replace("delivered_", "")
 
     order = supabase.table("orders").select(
@@ -2558,14 +2680,15 @@ async def rider_marked_delivered_handler(callback_query: types.CallbackQuery, bo
         "restaurants(whatsapp_phone_number_id, whatsapp_access_token)"
     ).eq("id", order_id).execute()
     if not order.data:
-        await callback_query.answer("Order not found.", show_alert=True)
+        await answer_callback_quietly(callback_query, "Order not found.", show_alert=True)
         return
     order_data = order.data[0]
     delivered = supabase.table("orders").update({"order_status": "delivered"}).eq("id", order_id).eq(
         "restaurant_id", order_data["restaurant_id"]).eq("order_status", "ready").select("id").execute()
     if not delivered.data:
-        await callback_query.answer("Already marked delivered", show_alert=True)
+        await answer_callback_quietly(callback_query, "Already marked delivered", show_alert=True)
         return
+    order_data["order_status"] = "delivered"
 
     try:
         await notify_order_customer(
@@ -2576,11 +2699,14 @@ async def rider_marked_delivered_handler(callback_query: types.CallbackQuery, bo
         logging.warning("Could not notify customer of delivery for order %s (missing contact details)", order_id)
 
     if callback_query.message.text:
-        await callback_query.message.edit_text(
+        await _edit_message_with_retry(
+            bot,
+            callback_query.message.chat.id,
+            callback_query.message.message_id,
             text=f"{callback_query.message.text}\n\n✅ Delivered.",
-            reply_markup=None,
+            reply_markup=build_kitchen_keyboard(order_data),
         )
-    await callback_query.answer("Marked delivered ✅")
+    await answer_callback_quietly(callback_query, "Marked delivered ✅")
 
 
 # ========== ORDER CONFIRMATION & PAYMENT ==========
@@ -3143,240 +3269,388 @@ async def notify_order_customer(bot: Bot, order: dict, message: str) -> None:
     else:
         raise ValueError("Customer notification details are missing for this order")
 
+
+async def answer_callback_quietly(callback_query, text: str | None = None, show_alert: bool = False):
+    """Acknowledge a callback immediately; stale/duplicate answers are harmless."""
+    try:
+        await callback_query.answer(text=text, show_alert=show_alert)
+    except TelegramBadRequest as exc:
+        detail = str(exc).lower()
+        if "query is too old" in detail or "query id is invalid" in detail:
+            return
+        logging.warning("Callback answer failed: %s", exc)
+    except Exception:
+        logging.warning("Callback answer failed", exc_info=True)
+
+
+_KEEP_TICKET_KEYBOARD = object()
+
+
+def _is_message_not_modified(exc: Exception) -> bool:
+    return "message is not modified" in str(exc).lower()
+
+
+async def _edit_message_with_retry(
+    bot: Bot,
+    chat_id,
+    message_id,
+    *,
+    text: str,
+    reply_markup=None,
+    is_photo: bool = False,
+) -> bool:
+    """Edit one message, retrying once on timeout/network/rate-limit errors."""
+    last_error: Exception | None = None
+    for attempt in range(2):
+        try:
+            if is_photo:
+                await bot.edit_message_caption(
+                    chat_id=chat_id,
+                    message_id=message_id,
+                    caption=text,
+                    reply_markup=reply_markup,
+                )
+            else:
+                await bot.edit_message_text(
+                    chat_id=chat_id,
+                    message_id=message_id,
+                    text=text,
+                    reply_markup=reply_markup,
+                )
+            return True
+        except TelegramRetryAfter as exc:
+            last_error = exc
+            if attempt == 0:
+                await asyncio.sleep(min(max(float(exc.retry_after), 0), 10))
+                continue
+        except TelegramBadRequest as exc:
+            if _is_message_not_modified(exc):
+                return True
+            last_error = exc
+            break
+        except (TelegramNetworkError, asyncio.TimeoutError, TimeoutError, aiohttp.ClientError) as exc:
+            last_error = exc
+            if attempt == 0:
+                continue
+        except Exception as exc:
+            last_error = exc
+            break
+    logging.warning("Kitchen ticket edit failed (message_id=%s): %s", message_id, last_error)
+    return False
+
+
+async def edit_kitchen_ticket(
+    bot: Bot,
+    order: dict,
+    message,
+    *,
+    append_text: str | None = None,
+    reply_markup=_KEEP_TICKET_KEYBOARD,
+    payment: dict | None = None,
+) -> bool:
+    """Edit a kitchen ticket, then post a fresh ticket if the edit cannot succeed.
+
+    The fresh ticket is the safety net for Telegram hangs: staff must always be
+    left with a message whose buttons match the order's current state.
+    """
+    is_photo = bool(getattr(message, "photo", None)) if message is not None else False
+    base_text = None
+    if message is not None:
+        base_text = getattr(message, "caption", None) if is_photo else getattr(message, "text", None)
+    if not base_text:
+        base_text = order.get("kitchen_message_text") or format_kitchen_ticket_text(order)
+    text = f"{base_text}{append_text or ''}"
+    keyboard = (
+        build_kitchen_keyboard(order, payment)
+        if reply_markup is _KEEP_TICKET_KEYBOARD
+        else reply_markup
+    )
+
+    chat_id = getattr(getattr(message, "chat", None), "id", None)
+    message_id = getattr(message, "message_id", None)
+    edited = False
+    if chat_id is not None and message_id is not None:
+        edited = await _edit_message_with_retry(
+            bot,
+            chat_id,
+            message_id,
+            text=text,
+            reply_markup=keyboard,
+            is_photo=is_photo,
+        )
+
+    if not edited:
+        logging.warning(
+            "Kitchen ticket could not be edited for order %s; posting a fresh ticket",
+            order.get("id"),
+        )
+        fallback_chat_id = (order.get("restaurants") or {}).get("kitchen_chat_id") or chat_id
+        await send_fresh_kitchen_ticket(
+            bot, order, chat_id=fallback_chat_id, payment=payment
+        )
+    return edited
+
+
+def normalize_order_reference(raw) -> str | None:
+    """Normalize '#9a15' / '9A15' to a short-id token, or None when invalid."""
+    token = re.sub(r"[\s#]", "", str(raw or "")).upper()
+    if not re.fullmatch(r"[0-9A-F]{1,8}", token):
+        return None
+    return token
+
+
+def resolve_staff_restaurant(chat_id, user_id) -> dict | None:
+    """Resolve the tenant owning this kitchen chat, falling back to its manager."""
+    response = supabase.table("restaurants").select(
+        "id, name, kitchen_chat_id, manager_telegram_id"
+    ).eq("kitchen_chat_id", chat_id).limit(1).execute()
+    if response.data:
+        return response.data[0]
+    if user_id is not None:
+        response = supabase.table("restaurants").select(
+            "id, name, kitchen_chat_id, manager_telegram_id"
+        ).eq("manager_telegram_id", user_id).limit(1).execute()
+        if response.data:
+            return response.data[0]
+    return None
+
+
+def find_orders_by_short_id(restaurant_id: str, token: str, scan_limit: int = 500) -> list[dict]:
+    """Find orders whose short id matches, strictly inside one restaurant."""
+    response = supabase.table("orders").select(
+        "id, order_status, payment_method, payment_status, order_type, created_at"
+    ).eq("restaurant_id", restaurant_id).order(
+        "created_at", desc=True
+    ).limit(scan_limit).execute()
+    return [
+        order for order in (response.data or [])
+        if order_short_id(order.get("id") or "") == token
+    ]
+
 @dp.callback_query(F.data.startswith("confirm_pay_"))
 async def confirm_payment_handler(callback_query: types.CallbackQuery, bot: Bot):
     """Kitchen confirms payment for bank transfer"""
+    await answer_callback_quietly(callback_query)
     order_id = callback_query.data.replace("confirm_pay_", "")
-    
+
+    order = fetch_kitchen_order(order_id)
+    if not order:
+        await answer_callback_quietly(callback_query, "Order not found.", show_alert=True)
+        return
+    restaurant_id = order.get("restaurant_id")
+
     # Update payment status in payments table
     supabase.table("payments")\
         .update({"status": "confirmed"})\
         .eq("order_id", order_id)\
+        .eq("restaurant_id", restaurant_id)\
         .execute()
-    
+
     # Update order payment status
     supabase.table("orders")\
         .update({"payment_status": "confirmed"})\
         .eq("id", order_id)\
+        .eq("restaurant_id", restaurant_id)\
         .execute()
-    
-    # Get order details
-    order = supabase.table("orders")\
-        .select("telegram_user_id, customer_contact, order_channel, restaurant_id, restaurants(kitchen_chat_id, whatsapp_phone_number_id, whatsapp_access_token)")\
-        .eq("id", order_id)\
-        .execute()
+    order["payment_status"] = "confirmed"
 
-    restaurant_id = None
-    
-    if order.data:
-        order_data = order.data[0]
-        restaurant_id = order_data.get("restaurant_id")
-        kitchen_chat_id = (order_data.get("restaurants") or {}).get("kitchen_chat_id")
+    kitchen_chat_id = (order.get("restaurants") or {}).get("kitchen_chat_id")
+    low_stock_items = await deduct_inventory_for_order(order_id)
+    await send_restock_alert(bot, restaurant_id, kitchen_chat_id, low_stock_items)
 
-        low_stock_items = await deduct_inventory_for_order(order_id)
-        await send_restock_alert(bot, order_data.get("restaurant_id"), kitchen_chat_id, low_stock_items)
-        
-        try:
-            await notify_order_customer(
-                bot, order_data,
-                f"✅ Your payment has been verified!\n"
-                f"Order #{order_short_id(order_id)} has been sent to the kitchen. 🍳"
-            )
-            
-            await send_order_receipt(bot, order_data, order_id)
-            
-        except Exception as e:
-            print(f"Failed to notify customer: {e}")
-    
-    # Update kitchen message
-    kitchen_keyboard = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="🍳 Mark as Preparing", callback_data=f"preparing_{order_id}")],
-        [InlineKeyboardButton(text="🍽️ Mark as Ready", callback_data=f"ready_{order_id}")]
-    ])
-    
-    await callback_query.message.edit_caption(
-        caption=callback_query.message.caption + "\n\n✅ PAYMENT CONFIRMED ✅",
-        reply_markup=kitchen_keyboard
+    try:
+        await notify_order_customer(
+            bot, order,
+            f"✅ Your payment has been verified!\n"
+            f"Order #{order_short_id(order_id)} has been sent to the kitchen. 🍳"
+        )
+        await send_order_receipt(bot, order, order_id)
+    except Exception:
+        logging.exception("Failed to notify customer after payment confirmation for order %s", order_id)
+
+    await edit_kitchen_ticket(
+        bot, order, callback_query.message, append_text="\n\n✅ PAYMENT CONFIRMED ✅"
     )
 
     if restaurant_id:
         await refresh_kitchen_order_board(bot, restaurant_id)
-    
-    await callback_query.answer("✅ Payment confirmed!")
+
+    await answer_callback_quietly(callback_query, "✅ Payment confirmed!")
 
 
 @dp.callback_query(F.data.startswith("reject_pay_"))
 async def reject_payment_handler(callback_query: types.CallbackQuery, bot: Bot):
     """Kitchen rejects payment"""
+    await answer_callback_quietly(callback_query)
     order_id = callback_query.data.replace("reject_pay_", "")
-    
+
+    order = fetch_kitchen_order(order_id)
+    if not order:
+        await answer_callback_quietly(callback_query, "Order not found.", show_alert=True)
+        return
+    restaurant_id = order.get("restaurant_id")
+
     # Update payment status
     supabase.table("payments")\
         .update({"status": "rejected"})\
         .eq("order_id", order_id)\
+        .eq("restaurant_id", restaurant_id)\
         .execute()
-    
+
     # Update order payment status
     supabase.table("orders")\
         .update({"payment_status": "rejected"})\
         .eq("id", order_id)\
+        .eq("restaurant_id", restaurant_id)\
         .execute()
-    
-    # Get order details
-    order = supabase.table("orders")\
-        .select("telegram_user_id, customer_contact, order_channel, order_type, restaurant_id, restaurants(whatsapp_phone_number_id, whatsapp_access_token)")\
-        .eq("id", order_id)\
-        .execute()
+    order["payment_status"] = "rejected"
 
-    restaurant_id = None
-    
-    if order.data:
-        order_data = order.data[0]
-        restaurant_id = order_data.get("restaurant_id")
-        
-        try:
-            await notify_order_customer(
-                bot, order_data,
-                f"❌ Your payment for Order #{order_short_id(order_id)} could not be verified.\n"
-                f"Please contact us or submit a new payment proof."
-            )
-        except Exception as e:
-            print(f"Failed to notify customer: {e}")
-    
-    await callback_query.message.edit_caption(
-        caption=callback_query.message.caption + "\n\n❌ PAYMENT REJECTED ❌",
-        reply_markup=None
+    try:
+        await notify_order_customer(
+            bot, order,
+            f"❌ Your payment for Order #{order_short_id(order_id)} could not be verified.\n"
+            f"Please contact us or submit a new payment proof."
+        )
+    except Exception:
+        logging.exception("Failed to notify customer after payment rejection for order %s", order_id)
+
+    await edit_kitchen_ticket(
+        bot, order, callback_query.message, append_text="\n\n❌ PAYMENT REJECTED ❌"
     )
 
     if restaurant_id:
         await refresh_kitchen_order_board(bot, restaurant_id)
-    
-    await callback_query.answer("❌ Payment rejected!")
+
+    await answer_callback_quietly(callback_query, "❌ Payment rejected!")
 
 
 @dp.callback_query(F.data.startswith("preparing_"))
 async def handle_preparing(callback_query: types.CallbackQuery, bot: Bot):
+    await answer_callback_quietly(callback_query)
     order_id = callback_query.data.replace("preparing_", "")
-    result = supabase.table("orders")\
-        .update({"order_status": "preparing"})\
-        .eq("id", order_id)\
-        .eq("order_status", "pending")\
-        .select("id, restaurant_id")\
-        .execute()
-    if not result.data:
-        await callback_query.answer("This order was cancelled or already updated.", show_alert=True)
-        try:
-            await callback_query.message.edit_reply_markup(reply_markup=None)
-        except Exception:
-            pass
+
+    order = fetch_kitchen_order(order_id)
+    if not order:
+        await answer_callback_quietly(callback_query, "Order not found.", show_alert=True)
         return
-    restaurant_id = result.data[0].get("restaurant_id")
-    
-    order = supabase.table("orders")\
-        .select("telegram_user_id, customer_contact, order_channel, restaurant_id, order_type, restaurants(whatsapp_phone_number_id, whatsapp_access_token)")\
-        .eq("id", order_id)\
-        .eq("restaurant_id", restaurant_id)\
-        .execute()
-    
-    if order.data:
+    restaurant_id = order.get("restaurant_id")
+    status = order.get("order_status")
+
+    if status == "cancelled":
+        await edit_kitchen_ticket(bot, order, callback_query.message, reply_markup=None)
+        await answer_callback_quietly(callback_query, "This order was cancelled.", show_alert=True)
+        return
+
+    if status in {"preparing", "ready", "delivered"}:
+        # Idempotent tap: re-render the controls for the current state only.
+        await edit_kitchen_ticket(bot, order, callback_query.message)
+        note = {
+            "preparing": "Already marked preparing",
+            "ready": "Already marked ready",
+            "delivered": "Already delivered",
+        }.get(status)
+        await answer_callback_quietly(callback_query, note)
+        return
+
+    if not claim_order_status(order_id, restaurant_id, "preparing", {"pending", "received"}):
+        refreshed = fetch_kitchen_order(order_id, restaurant_id)
+        if refreshed:
+            await edit_kitchen_ticket(bot, refreshed, callback_query.message)
+            note = {
+                "preparing": "Already marked preparing",
+                "ready": "Already marked ready",
+                "delivered": "Already delivered",
+                "cancelled": "This order was cancelled.",
+            }.get(refreshed.get("order_status"), "Already updated")
+            await answer_callback_quietly(callback_query, note)
+        else:
+            await answer_callback_quietly(callback_query, "Order not found.", show_alert=True)
+        return
+
+    order["order_status"] = "preparing"
+    try:
         await notify_order_customer(
-            bot, order.data[0],
+            bot, order,
             f"🍳 Your order #{order_short_id(order_id)} is now being prepared!"
         )
+    except Exception:
+        logging.exception("Failed to notify customer that order %s is preparing", order_id)
 
-        restaurant_id = order.data[0].get("restaurant_id")
-        if restaurant_id:
-            await refresh_kitchen_order_board(bot, restaurant_id)
-
-    ready_keyboard = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="✅ Mark as Ready", callback_data=f"ready_{order_id}")]
-    ])
-    if callback_query.message.photo:
-        await callback_query.message.edit_caption(
-            caption=f"{callback_query.message.caption}\n\n🍳 Order marked as preparing.",
-            reply_markup=ready_keyboard
-        )
-    else:
-        await callback_query.message.edit_text(
-            text=f"{callback_query.message.text}\n\n🍳 Order marked as preparing.",
-            reply_markup=ready_keyboard
-        )
-    
-    await callback_query.answer("Marked as preparing!")
+    await refresh_kitchen_order_board(bot, restaurant_id)
+    await edit_kitchen_ticket(
+        bot, order, callback_query.message, append_text="\n\n🍳 Order marked as preparing."
+    )
+    await answer_callback_quietly(callback_query, "Marked as preparing!")
 
 
 @dp.callback_query(F.data.startswith("ready_"))
 
 async def handle_ready(callback_query: CallbackQuery, bot: Bot):
     """Kitchen marks order as ready"""
+    await answer_callback_quietly(callback_query)
     order_id = callback_query.data.replace("ready_", "")
-    
-    # Update only an order that has not already advanced or been cancelled.
-    result = supabase.table("orders")\
-        .update({"order_status": "ready"})\
-        .eq("id", order_id)\
-        .in_("order_status", ["pending", "preparing"])\
-        .select("id, restaurant_id")\
-        .execute()
-    if not result.data:
-        await callback_query.answer("This order was cancelled or already updated.", show_alert=True)
-        try:
-            await callback_query.message.edit_reply_markup(reply_markup=None)
-        except Exception:
-            pass
+
+    order = fetch_kitchen_order(order_id)
+    if not order:
+        await answer_callback_quietly(callback_query, "Order not found.", show_alert=True)
         return
-    restaurant_id = result.data[0].get("restaurant_id")
-    
-    # Get order details
-    order = supabase.table("orders")\
-        .select("telegram_user_id, customer_name, customer_contact, order_channel, restaurant_id, order_type, payment_method, dispatch_sent_at, restaurants(whatsapp_phone_number_id, whatsapp_access_token)")\
-        .eq("id", order_id)\
-        .eq("restaurant_id", restaurant_id)\
-        .execute()
+    restaurant_id = order.get("restaurant_id")
+    status = order.get("order_status")
 
-    # Determine if we need to show the "Send to Rider" button for delivery orders    
-    final_keyboard = None
-    if order.data and order.data[0].get("order_type") == "delivery" and not order.data[0].get("dispatch_sent_at"):
-        final_keyboard = InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text="🛵 Send to Rider", callback_data=f"dispatch_{order_id}")]
-        ])
+    if status == "cancelled":
+        await edit_kitchen_ticket(bot, order, callback_query.message, reply_markup=None)
+        await answer_callback_quietly(callback_query, "This order was cancelled.", show_alert=True)
+        return
 
-    if order.data:
-        order_data = order.data[0]
-        customer_name = order_data["customer_name"]
-        restaurant_id = order_data.get("restaurant_id")
-        order_type = order_data.get("order_type", "dine_in")
-        
-        if order_type == "dine_in":
-            ready_message = f"✅ Hi {customer_name}, your order #{order_short_id(order_id)} is ready! Your waiter will bring it to your table shortly."
-        elif order_type == "delivery":
-            ready_message = f"✅ Hi {customer_name}, your order #{order_short_id(order_id)} is ready and on its way to you! 🛵"
-        else:  # pickup
-            ready_message = f"✅ Hi {customer_name}, your order #{order_short_id(order_id)} is ready for collection! Please come pick it up at the counter."
-        
-        await notify_order_customer(bot, order_data, ready_message)
-        if order_data.get("payment_method") in HELD_RECEIPT_METHODS:
+    if status in {"ready", "delivered"}:
+        # Never move an order backwards or re-fire notifications.
+        await edit_kitchen_ticket(bot, order, callback_query.message)
+        note = "Already marked ready" if status == "ready" else "Already delivered"
+        await answer_callback_quietly(callback_query, note)
+        return
+
+    # Update only an order that has not already advanced or been cancelled.
+    if not claim_order_status(order_id, restaurant_id, "ready", {"pending", "received", "preparing"}):
+        refreshed = fetch_kitchen_order(order_id, restaurant_id)
+        if refreshed:
+            await edit_kitchen_ticket(bot, refreshed, callback_query.message)
+            note = {
+                "ready": "Already marked ready",
+                "delivered": "Already delivered",
+                "cancelled": "This order was cancelled.",
+            }.get(refreshed.get("order_status"), "Already updated")
+            await answer_callback_quietly(callback_query, note)
+        else:
+            await answer_callback_quietly(callback_query, "Order not found.", show_alert=True)
+        return
+
+    order["order_status"] = "ready"
+    customer_name = order.get("customer_name") or "Customer"
+    order_type = order.get("order_type", "dine_in")
+
+    if order_type == "dine_in":
+        ready_message = f"✅ Hi {customer_name}, your order #{order_short_id(order_id)} is ready! Your waiter will bring it to your table shortly."
+    elif order_type == "delivery":
+        ready_message = f"✅ Hi {customer_name}, your order #{order_short_id(order_id)} is ready and on its way to you! 🛵"
+    else:  # pickup
+        ready_message = f"✅ Hi {customer_name}, your order #{order_short_id(order_id)} is ready for collection! Please come pick it up at the counter."
+
+    try:
+        await notify_order_customer(bot, order, ready_message)
+        if order.get("payment_method") in HELD_RECEIPT_METHODS:
             try:
-                await send_order_receipt(bot, order_data, order_id, release=True)
+                await send_order_receipt(bot, order, order_id, release=True)
             except Exception:
                 logging.exception("Failed to release ready receipt for order %s", order_id)
-    
-    # Update kitchen message
-    if callback_query.message.photo:
-        await callback_query.message.edit_caption(
-            caption=f"{callback_query.message.caption}\n\n🍽️ Order marked as ready. Customer notified.",
-            reply_markup=final_keyboard
-        )
-    else:
-        await callback_query.message.edit_text(
-            text=f"{callback_query.message.text}\n\n🍽️ Order marked as ready. Customer notified.",
-            reply_markup=final_keyboard
-        )
+    except Exception:
+        logging.exception("Failed to notify customer that order %s is ready", order_id)
 
-    if restaurant_id:
-        await refresh_kitchen_order_board(bot, restaurant_id)
-    
-    await callback_query.answer("Done!")
+    await refresh_kitchen_order_board(bot, restaurant_id)
+    await edit_kitchen_ticket(
+        bot, order, callback_query.message,
+        append_text="\n\n🍽️ Order marked as ready. Customer notified.",
+    )
+    await answer_callback_quietly(callback_query, "Done!")
 
 @dp.message(Command("cancel"))
 async def cancel_order(message: types.Message, state: FSMContext):
@@ -4480,7 +4754,92 @@ async def pending_orders(message: types.Message):
     await message.answer(
         f"📊 <b>Current Queue</b>\n\n"
         f"⏳ Pending: {len(filter_orders_visible_to_kitchen(pending.data or []))}\n"
-        f"🍳 Preparing: {preparing.count or 0}"
+        f"🍳 Preparing: {preparing.count or 0}\n\n"
+        f"Tip: /order &lt;id&gt; re-posts an order ticket."
+    )
+
+
+@dp.message(Command("order"))
+async def kitchen_order_lookup(message: types.Message, bot: Bot):
+    """Re-post a kitchen ticket by short id, scoped to this chat's restaurant."""
+    parts = (message.text or "").split(maxsplit=1)
+    token = normalize_order_reference(parts[1] if len(parts) > 1 else "")
+    if not token:
+        await message.answer("Usage: /order <id> (for example /order 9A15)")
+        return
+
+    user_id = message.from_user.id if message.from_user else None
+    restaurant = resolve_staff_restaurant(message.chat.id, user_id)
+    if not restaurant:
+        await message.answer(
+            "⚠️ /order only works in a registered kitchen group or from the restaurant manager."
+        )
+        return
+
+    matches = find_orders_by_short_id(restaurant["id"], token)
+    if not matches:
+        await message.answer(
+            f"No order #{token} found for this restaurant."
+        )
+        return
+
+    if len(matches) > 1:
+        rows = [
+            [InlineKeyboardButton(
+                text=f"#{order_short_id(order['id'])} — {order.get('order_status', 'unknown')}",
+                callback_data=f"orderpick_{order['id']}",
+            )]
+            for order in matches[:5]
+        ]
+        await message.answer(
+            f"Multiple orders match #{token}. Choose one:",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
+        )
+        return
+
+    order = fetch_kitchen_order(matches[0]["id"], restaurant["id"])
+    if not order or not filter_orders_visible_to_kitchen([order]):
+        await message.answer(f"Order #{token} is not available to the kitchen yet.")
+        return
+
+    sent = await send_fresh_kitchen_ticket(
+        bot, order,
+        chat_id=restaurant.get("kitchen_chat_id") or message.chat.id,
+        heading="🎫 <b>ORDER",
+    )
+    if sent:
+        await message.answer(f"🎫 Ticket for #{token} posted.")
+    else:
+        await message.answer(f"Could not post the ticket for #{token}.")
+
+
+@dp.callback_query(F.data.startswith("orderpick_"))
+async def kitchen_order_pick(callback_query: types.CallbackQuery, bot: Bot):
+    """Post the ticket chosen from an ambiguous /order result."""
+    await answer_callback_quietly(callback_query)
+    order_id = callback_query.data[len("orderpick_"):]
+    user_id = callback_query.from_user.id if callback_query.from_user else None
+    restaurant = resolve_staff_restaurant(callback_query.message.chat.id, user_id)
+    if not restaurant:
+        await answer_callback_quietly(
+            callback_query, "Not available in this chat.", show_alert=True
+        )
+        return
+
+    order = fetch_kitchen_order(order_id, restaurant["id"])
+    if not order or not filter_orders_visible_to_kitchen([order]):
+        await answer_callback_quietly(callback_query, "Order not found.", show_alert=True)
+        return
+
+    sent = await send_fresh_kitchen_ticket(
+        bot, order,
+        chat_id=restaurant.get("kitchen_chat_id") or callback_query.message.chat.id,
+        heading="🎫 <b>ORDER",
+    )
+    await answer_callback_quietly(
+        callback_query,
+        "Ticket posted." if sent else "Could not post the ticket.",
+        show_alert=True,
     )
 
 
