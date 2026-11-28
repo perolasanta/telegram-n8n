@@ -11,6 +11,10 @@ import logging
 import os
 from typing import Any
 
+import httpx
+
+import http_clients
+
 
 PAYSTACK_API_BASE = "https://api.paystack.co"
 
@@ -160,7 +164,6 @@ async def create_transfer_charge(order: dict, restaurant: dict, customer_email: 
                                  expiry_minutes: int = 30) -> dict | None:
     """Create a temporary account. A timeout is reconciled once, never retried."""
     secret = os.getenv("PAYSTACK_SECRET_KEY")
-    import aiohttp
     channel = str(order.get("order_channel") or order.get("channel") or "unknown")
     try:
         payload = build_transfer_charge_payload(order, restaurant, customer_email, expiry_minutes)
@@ -174,25 +177,33 @@ async def create_transfer_charge(order: dict, restaurant: dict, customer_email: 
         return None
     headers = {"Authorization": f"Bearer {secret}", "Content-Type": "application/json"}
     try:
-        timeout = aiohttp.ClientTimeout(total=20)
-        async with aiohttp.ClientSession(timeout=timeout) as session:
-            async with session.post(f"{PAYSTACK_API_BASE}/charge", headers=headers, json=payload) as response:
-                result = await response.json(content_type=None)
-                parsed = parse_transfer_response(result)
-                if response.status < 300 and result.get("status") and parsed:
-                    return parsed
-                stage = "paystack_response_missing_account" if response.status < 300 else "paystack_http_error"
-                logging.error("Paystack transfer failed stage=%s channel=%s restaurant_id=%s order_id=%s paystack_reference=%s http_status=%s paystack_code=%s paystack_message=%s fbtrace=%s", stage, channel, restaurant.get("id"), order.get("id"), reference, response.status, result.get("code"), result.get("message"), result.get("fbtrace_id"))
-    except (aiohttp.ClientError, TimeoutError):
+        client = http_clients.get_paystack_client()
+        response = await client.post(
+            f"{PAYSTACK_API_BASE}/charge",
+            headers=headers,
+            json=payload,
+            timeout=httpx.Timeout(20.0, connect=5.0),
+        )
+        result = response.json()
+        parsed = parse_transfer_response(result)
+        if response.status_code < 300 and result.get("status") and parsed:
+            return parsed
+        stage = "paystack_response_missing_account" if response.status_code < 300 else "paystack_http_error"
+        logging.error("Paystack transfer failed stage=%s channel=%s restaurant_id=%s order_id=%s paystack_reference=%s http_status=%s paystack_code=%s paystack_message=%s fbtrace=%s", stage, channel, restaurant.get("id"), order.get("id"), reference, response.status_code, result.get("code"), result.get("message"), result.get("fbtrace_id"))
+    except (httpx.HTTPError, TimeoutError):
         # A request may have reached Paystack. Verify exactly once before cancelling.
         try:
-            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15)) as session:
-                async with session.get(f"{PAYSTACK_API_BASE}/transaction/verify/{reference}", headers=headers) as response:
-                    verified = await response.json(content_type=None)
-                    parsed = parse_transfer_response(verified)
-                    if response.status < 300 and parsed:
-                        return parsed
-        except (aiohttp.ClientError, TimeoutError):
+            client = http_clients.get_paystack_client()
+            response = await client.get(
+                f"{PAYSTACK_API_BASE}/transaction/verify/{reference}",
+                headers=headers,
+                timeout=httpx.Timeout(15.0, connect=5.0),
+            )
+            verified = response.json()
+            parsed = parse_transfer_response(verified)
+            if response.status_code < 300 and parsed:
+                return parsed
+        except (httpx.HTTPError, TimeoutError):
             pass
         logging.error("Paystack transfer failed stage=paystack_timeout channel=%s restaurant_id=%s order_id=%s paystack_reference=%s", channel, restaurant.get("id"), order.get("id"), reference)
     return None

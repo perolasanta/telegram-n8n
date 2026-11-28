@@ -23,6 +23,7 @@ import uuid
 #from apscheduler.schedulers.asyncio import AsyncIOScheduler
 #from apscheduler.triggers.cron import CronTrigger
 from reports import generate_daily_report, generate_weekly_report
+import http_clients
 from receipt_generator import generate_receipt_pdf
 from aiogram.types import FSInputFile
 import pytz
@@ -979,12 +980,12 @@ async def resolve_bank_code(bank_name: str) -> str | None:
     if not PAYSTACK_SECRET_KEY:
         return None
 
-    async with aiohttp.ClientSession() as session:
-        async with session.get(
-            f"{PAYSTACK_API_BASE}/bank",
-            headers={"Authorization": f"Bearer {PAYSTACK_SECRET_KEY}"}
-        ) as resp:
-            data = await resp.json()
+    client = http_clients.get_paystack_client()
+    response = await client.get(
+        f"{PAYSTACK_API_BASE}/bank",
+        headers={"Authorization": f"Bearer {PAYSTACK_SECRET_KEY}"},
+    )
+    data = response.json()
 
     if not data.get("status") or not data.get("data"):
         return None
@@ -1019,16 +1020,16 @@ async def create_paystack_subaccount(restaurant_id: str) -> dict:
         "percentage_charge": PAYSTACK_COMMISSION_PERCENTAGE
     }
 
-    async with aiohttp.ClientSession() as session:
-        async with session.post(
-            f"{PAYSTACK_API_BASE}/subaccount",
-            headers={
-                "Authorization": f"Bearer {PAYSTACK_SECRET_KEY}",
-                "Content-Type": "application/json"
-            },
-            json=payload
-        ) as resp:
-            result = await resp.json()
+    client = http_clients.get_paystack_client()
+    response = await client.post(
+        f"{PAYSTACK_API_BASE}/subaccount",
+        headers={
+            "Authorization": f"Bearer {PAYSTACK_SECRET_KEY}",
+            "Content-Type": "application/json"
+        },
+        json=payload
+    )
+    result = response.json()
 
     if not result.get("status") or not result.get("data"):
         raise ValueError(result.get("message") or "Failed to create Paystack subaccount")
@@ -1059,16 +1060,16 @@ async def create_paystack_payment_link(order_id: str, amount: float, email: str,
         **split_fields(amount),
     }
 
-    async with aiohttp.ClientSession() as session:
-        async with session.post(
-            f"{PAYSTACK_API_BASE}/transaction/initialize",
-            headers={
-                "Authorization": f"Bearer {PAYSTACK_SECRET_KEY}",
-                "Content-Type": "application/json"
-            },
-            json=payload
-        ) as resp:
-            result = await resp.json()
+    client = http_clients.get_paystack_client()
+    response = await client.post(
+        f"{PAYSTACK_API_BASE}/transaction/initialize",
+        headers={
+            "Authorization": f"Bearer {PAYSTACK_SECRET_KEY}",
+            "Content-Type": "application/json"
+        },
+        json=payload
+    )
+    result = response.json()
 
     if not result.get("status") or not result.get("data"):
         raise ValueError(result.get("message") or "Failed to initialize Paystack payment")
@@ -1172,11 +1173,17 @@ async def send_fresh_kitchen_ticket(
     order_text = format_kitchen_ticket_text(order, heading=heading)
     keyboard = build_kitchen_keyboard(order, payment)
     try:
-        sent_message = await bot.send_message(
-            kitchen_chat_id, text=order_text, reply_markup=keyboard
+        sent_message = await call_with_retry_after(
+            bot.send_message,
+            kitchen_chat_id,
+            text=order_text,
+            reply_markup=keyboard,
         )
     except Exception:
         logging.exception("Failed to post kitchen ticket for order %s", order.get("id"))
+        return None
+    if sent_message is _RETRY_AFTER_FAILED:
+        logging.warning("Kitchen ticket for order %s was rate limited twice", order.get("id"))
         return None
 
     try:
@@ -1291,11 +1298,14 @@ async def send_rush_hour_alert_if_needed(bot: Bot, restaurant: dict, pending_cou
         return
 
     try:
-        await bot.send_message(
+        sent = await call_with_retry_after(
+            bot.send_message,
             int(manager_id),
             f"⚠️ <b>{pending_count} orders pending at {escape(restaurant.get('name', 'Restaurant'))}.</b>\n"
-            "Kitchen may need support."
+            "Kitchen may need support.",
         )
+        if sent is _RETRY_AFTER_FAILED:
+            return
         supabase.table("restaurants")\
             .update({"kitchen_rush_alert_date": today})\
             .eq("id", restaurant["id"])\
@@ -1328,18 +1338,24 @@ async def refresh_kitchen_order_board(bot: Bot, restaurant_id: str):
 
     if message_id and message_date == today and board_pinned:
         try:
-            await bot.edit_message_text(
+            edited = await call_with_retry_after(
+                bot.edit_message_text,
                 text=board_text,
                 chat_id=kitchen_chat_id,
-                message_id=int(message_id)
+                message_id=int(message_id),
             )
-            await send_rush_hour_alert_if_needed(bot, restaurant, pending_count, today)
-            return
+            if edited is _RETRY_AFTER_FAILED:
+                logging.error("Kitchen order board edit was rate limited twice; creating a new board")
+            else:
+                await send_rush_hour_alert_if_needed(bot, restaurant, pending_count, today)
+                return
         except Exception as e:
             logging.error(f"Failed to edit kitchen order board, creating a new one: {e}")
 
     try:
-        sent_message = await bot.send_message(kitchen_chat_id, board_text)
+        sent_message = await call_with_retry_after(bot.send_message, kitchen_chat_id, board_text)
+        if sent_message is _RETRY_AFTER_FAILED:
+            raise RuntimeError("kitchen board send was rate limited twice")
         board_pinned = False
         try:
             await bot.pin_chat_message(
@@ -2552,12 +2568,15 @@ async def send_order_to_kitchen(
     if payment_proof:
         # Bank transfer - with payment proof
         try:
-            sent_message = await bot.send_photo(
+            sent_message = await call_with_retry_after(
+                bot.send_photo,
                 kitchen_chat_id,
                 photo=payment_proof,
                 caption=order_text,
-                reply_markup=keyboard
+                reply_markup=keyboard,
             )
+            if sent_message is _RETRY_AFTER_FAILED:
+                raise TelegramBadRequest(method="sendPhoto", message="rate limited")
         except TelegramBadRequest:
             # The proof couldn't be attached (bad file_id, expired media, etc.),
             # but the kitchen must always receive a ticket. Fall back to the full
@@ -2569,19 +2588,27 @@ async def send_order_to_kitchen(
             sent_text = (
                 full_text + "\n\nProof could not be attached, ask the customer to resend."
             )[:4096]
-            sent_message = await bot.send_message(
+            sent_message = await call_with_retry_after(
+                bot.send_message,
                 kitchen_chat_id,
                 text=sent_text,
-                reply_markup=keyboard
+                reply_markup=keyboard,
             )
+            if sent_message is _RETRY_AFTER_FAILED:
+                logging.warning("Kitchen text ticket for order %s was rate limited twice", order_id)
+                return
     else:
         # Other payment methods
         print(f"DEBUG kitchen_chat_id={kitchen_chat_id!r} type={type(kitchen_chat_id)}")
-        sent_message = await bot.send_message(
+        sent_message = await call_with_retry_after(
+            bot.send_message,
             kitchen_chat_id,
             text=order_text,
-            reply_markup=keyboard
+            reply_markup=keyboard,
         )
+        if sent_message is _RETRY_AFTER_FAILED:
+            logging.warning("Kitchen ticket for order %s was rate limited twice", order_id)
+            return
 
     try:
         supabase.table("orders").update({
@@ -3268,6 +3295,29 @@ async def notify_order_customer(bot: Bot, order: dict, message: str) -> None:
         await bot.send_message(order["telegram_user_id"], message)
     else:
         raise ValueError("Customer notification details are missing for this order")
+
+
+_RETRY_AFTER_FAILED = object()
+
+
+async def call_with_retry_after(func, *args, **kwargs):
+    """Call a Telegram API method, retrying once after ``TelegramRetryAfter``.
+
+    Returns ``_RETRY_AFTER_FAILED`` when the second attempt is still rate
+    limited. Other exceptions are re-raised so existing callers keep their
+    current error handling.
+    """
+    try:
+        return await func(*args, **kwargs)
+    except TelegramRetryAfter as exc:
+        wait = min(max(float(exc.retry_after or 0), 0), 10)
+        logging.warning("Telegram rate limit hit; retrying once in %ss", wait)
+        await asyncio.sleep(wait)
+        try:
+            return await func(*args, **kwargs)
+        except TelegramRetryAfter:
+            logging.warning("Telegram rate limit persisted after one retry", exc_info=True)
+            return _RETRY_AFTER_FAILED
 
 
 async def answer_callback_quietly(callback_query, text: str | None = None, show_alert: bool = False):

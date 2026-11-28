@@ -8,6 +8,7 @@ os.environ.setdefault("SUPABASE_SERVICE_KEY", "test-service-key")
 os.environ.setdefault("PAYSTACK_SECRET_KEY", "sk_test_do_not_log_this")
 
 import main
+import http_clients
 
 
 class Result:
@@ -49,9 +50,9 @@ class FakeDB:
 
 
 class Response:
-    status = 422
+    status_code = 422
 
-    async def json(self, **_):
+    def json(self, **_):
         return {"status": False, "message": "Refund is not allowed", "code": "refund_not_allowed"}
 
     async def __aenter__(self):
@@ -61,21 +62,15 @@ class Response:
         return False
 
 
-class Session:
-    def post(self, *_args, **_kwargs):
+class Client:
+    async def post(self, *_args, **_kwargs):
         return Response()
-
-    async def __aenter__(self):
-        return self
-
-    async def __aexit__(self, *_):
-        return False
 
 
 class PaystackRefundDiagnosticsTests(unittest.IsolatedAsyncioTestCase):
     async def test_api_failure_logs_safe_paystack_reason(self):
         with patch.object(main, "supabase", FakeDB()), \
-             patch.object(main.aiohttp, "ClientSession", return_value=Session()):
+             patch.object(http_clients, "get_paystack_client", return_value=Client()):
             with self.assertLogs(main.logger, "WARNING") as logs:
                 result = await main.refund_paystack_payment("ref-1")
         text = "\n".join(logs.output)

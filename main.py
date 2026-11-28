@@ -1,5 +1,5 @@
 from fastapi import FastAPI, Request
-from fastapi.responses import HTMLResponse, PlainTextResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, PlainTextResponse, RedirectResponse, JSONResponse
 from aiogram.types import Update
 from bot import (
     bot,
@@ -23,11 +23,11 @@ import os
 import json
 import logging
 import asyncio
-import aiohttp
 import hmac
 import hashlib
 import html
 import re
+import time
 from urllib.parse import quote
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
@@ -40,10 +40,19 @@ from reports import generate_daily_report_for_window, generate_weekly_report, ge
 from whatsapp import handle_whatsapp_webhook, is_whatsapp_addon_active, make_table_token, resync_catalog_availability
 from paystack_transfer import build_order_status_text, transfer_customer_wording
 
+import httpx
+import http_clients
+
 
 FASTAPI_WEBHOOK_URL = os.getenv("FASTAPI_WEBHOOK_URL","https://telegram-n8n-restaurant-bot.onrender.com")  # Replace with your actual webhook URL
 PAYSTACK_SECRET_KEY = os.getenv("PAYSTACK_SECRET_KEY")
 TELEGRAM_BOT_USERNAME = os.getenv("TELEGRAM_BOT_USERNAME")
+
+# Optional webhook hardening. Both are unset by default so existing deployments
+# keep working exactly as before until the owner adds the values.
+WHATSAPP_APP_SECRET = os.getenv("WHATSAPP_APP_SECRET")
+TELEGRAM_WEBHOOK_SECRET = os.getenv("TELEGRAM_WEBHOOK_SECRET")
+ADMIN_API_KEY = os.getenv("ADMIN_API_KEY")
 
 # URL of  n8n Heartbeat Webhook
 N8N_HEARTBEAT_URL=os.getenv("N8N_HEARTBEAT_URL", "https://n8n-atad.onrender.com/webhook/heartbeat")
@@ -56,6 +65,90 @@ logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 scheduler = AsyncIOScheduler(timezone = pytz.timezone("Africa/Lagos"))
+
+# ---------------------------------------------------------------------------
+# Webhook and admin-route hardening helpers
+# ---------------------------------------------------------------------------
+
+ADMIN_MAX_FAILED_ATTEMPTS = 5
+ADMIN_FAILURE_WINDOW_SECONDS = 600
+_admin_failed_attempts: dict[str, list[float]] = {}
+
+
+def _whatsapp_signature_ok(body: bytes, header: str | None) -> bool:
+    """Verify Meta's X-Hub-Signature-256 header against the raw request body."""
+    if not WHATSAPP_APP_SECRET:
+        return True
+    if not header or not header.startswith("sha256="):
+        return False
+    expected = "sha256=" + hmac.new(
+        WHATSAPP_APP_SECRET.encode("utf-8"), body, hashlib.sha256
+    ).hexdigest()
+    return hmac.compare_digest(header, expected)
+
+
+def _telegram_secret_ok(request: Request) -> bool:
+    """Verify Telegram's secret header when TELEGRAM_WEBHOOK_SECRET is set."""
+    if not TELEGRAM_WEBHOOK_SECRET:
+        return True
+    supplied = request.headers.get("x-telegram-bot-api-secret-token") or ""
+    return hmac.compare_digest(supplied, TELEGRAM_WEBHOOK_SECRET)
+
+
+def _webhook_secret_kwargs() -> dict:
+    """Only send secret_token when configured, so unset deployments are unchanged."""
+    return {"secret_token": TELEGRAM_WEBHOOK_SECRET} if TELEGRAM_WEBHOOK_SECRET else {}
+
+
+def _admin_client_key(request: Request) -> str:
+    forwarded = request.headers.get("x-forwarded-for")
+    if forwarded:
+        return forwarded.split(",")[0].strip()
+    return request.client.host if request.client else "unknown"
+
+
+def _admin_key_matches(request: Request) -> bool:
+    if not ADMIN_API_KEY:
+        return False
+    supplied = request.headers.get("x-admin-key") or ""
+    return hmac.compare_digest(supplied, ADMIN_API_KEY)
+
+
+def _admin_retry_after(key: str) -> int:
+    now = time.monotonic()
+    attempts = [
+        stamp for stamp in _admin_failed_attempts.get(key, [])
+        if now - stamp < ADMIN_FAILURE_WINDOW_SECONDS
+    ]
+    if attempts:
+        _admin_failed_attempts[key] = attempts
+    else:
+        _admin_failed_attempts.pop(key, None)
+    if len(attempts) < ADMIN_MAX_FAILED_ATTEMPTS:
+        return 0
+    return max(1, int(ADMIN_FAILURE_WINDOW_SECONDS - (now - attempts[0])))
+
+
+def authorize_admin(request: Request):
+    """Return None when authorized, otherwise the response to send.
+
+    A correct key is always allowed (and clears earlier failures). Incorrect
+    keys are limited to five attempts per client per ten minutes.
+    """
+    key = _admin_client_key(request)
+    if _admin_key_matches(request):
+        _admin_failed_attempts.pop(key, None)
+        return None
+    retry_after = _admin_retry_after(key)
+    if retry_after:
+        return JSONResponse(
+            {"ok": False, "error": "too many attempts"},
+            status_code=429,
+            headers={"Retry-After": str(retry_after)},
+        )
+    _admin_failed_attempts.setdefault(key, []).append(time.monotonic())
+    return JSONResponse({"ok": False, "error": "unauthorized"}, status_code=401)
+
 
 LANDING_HEADERS = {
     "Cache-Control": "no-store",
@@ -443,18 +536,16 @@ async def notify_expiring_subscriptions():
 
 async def ping_n8n_periodically():
     #Background task to keep n8n awake on Render's free tier.
-    async with aiohttp.ClientSession() as session:
-        while True:
+    while True:
+        try:
+            client = http_clients.get_n8n_client()
+            response = await client.get(N8N_HEARTBEAT_URL, timeout=http_clients.N8N_TIMEOUT)
+            print(f"Pinged n8n: {response.status_code}")
+        except Exception as e:
+            print(f"Ping failed: {e}")
 
-            try:
-                    
-                    async with session.get(N8N_HEARTBEAT_URL) as response:
-                        print(f"Pinged n8n: {response.status}")
-            except Exception as e:
-                print(f"Ping failed: {e}")
-            
-            # Ping every 10 minutes to stay within Render's 15-min window
-            await asyncio.sleep(600)
+        # Ping every 10 minutes to stay within Render's 15-min window
+        await asyncio.sleep(600)
 
 
 async def get_bot_for_order(order_data: dict) -> Bot:
@@ -466,6 +557,8 @@ async def get_bot_for_order(order_data: dict) -> Bot:
 
 @app.post("/webhook")
 async def webhook(request:Request):
+    if not _telegram_secret_ok(request):
+        return JSONResponse({"ok": False, "error": "forbidden"}, status_code=403)
     try:
         data = await request.json()
         update = Update(**data)
@@ -485,7 +578,10 @@ async def whatsapp_verify(request: Request):
 
 @app.post("/webhook/whatsapp")
 async def whatsapp_webhook(request: Request):
-    payload = await request.json()
+    body = await request.body()
+    if not _whatsapp_signature_ok(body, request.headers.get("x-hub-signature-256")):
+        return JSONResponse({"status": "forbidden"}, status_code=403)
+    payload = json.loads(body) if body else {}
     try:
         await handle_whatsapp_webhook(payload, supabase, bot)  # bot = your existing Telegram bot
     except Exception as e:
@@ -560,13 +656,16 @@ async def confirm_paystack_payment(reference: str, source: str, webhook_data: di
     """
     data = webhook_data or {}
     if not webhook_data:
-        import aiohttp
         try:
-            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15)) as session:
-                async with session.get(f"https://api.paystack.co/transaction/verify/{reference}", headers={"Authorization": f"Bearer {PAYSTACK_SECRET_KEY}"}) as response:
-                    payload = await response.json(content_type=None)
-                    data = payload.get("data") if isinstance(payload, dict) else {}
-        except (aiohttp.ClientError, TimeoutError):
+            client = http_clients.get_paystack_client()
+            response = await client.get(
+                f"https://api.paystack.co/transaction/verify/{reference}",
+                headers={"Authorization": f"Bearer {PAYSTACK_SECRET_KEY}"},
+                timeout=httpx.Timeout(15.0, connect=5.0),
+            )
+            payload = response.json()
+            data = payload.get("data") if isinstance(payload, dict) else {}
+        except (httpx.HTTPError, TimeoutError):
             logger.warning("Paystack status verification failed reference=%s", reference)
             return {"status": "unavailable"}
     if not isinstance(data, dict) or str(data.get("reference") or reference) != reference:
@@ -737,15 +836,20 @@ async def refund_paystack_payment(reference: str, amount=None):
     provider_message = None
     provider_code = None
     try:
-        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=20)) as session:
-            payload = {"transaction": reference}
-            if amount is not None:
-                payload["amount"] = int((refund_amount * 100).to_integral_value())
-            async with session.post("https://api.paystack.co/refund", headers={"Authorization": f"Bearer {PAYSTACK_SECRET_KEY}", "Content-Type": "application/json"}, json=payload) as response:
-                data = await response.json(content_type=None)
-                http_status = response.status
+        client = http_clients.get_paystack_client()
+        payload = {"transaction": reference}
+        if amount is not None:
+            payload["amount"] = int((refund_amount * 100).to_integral_value())
+        response = await client.post(
+            "https://api.paystack.co/refund",
+            headers={"Authorization": f"Bearer {PAYSTACK_SECRET_KEY}", "Content-Type": "application/json"},
+            json=payload,
+            timeout=httpx.Timeout(20.0, connect=5.0),
+        )
+        data = response.json()
+        http_status = response.status_code
         refund = data.get("data") if isinstance(data, dict) else {}
-        if response.status >= 300 or not data.get("status"):
+        if response.status_code >= 300 or not data.get("status"):
             failure_stage = "api_error"
             provider_message = data.get("message") if isinstance(data, dict) else None
             provider_code = data.get("code") if isinstance(data, dict) else None
@@ -757,7 +861,7 @@ async def refund_paystack_payment(reference: str, amount=None):
         except Exception:
             logger.exception("Refund customer notification failed reference=%s", reference)
         return {"status": "ok"}
-    except (aiohttp.ClientError, TimeoutError):
+    except (httpx.HTTPError, TimeoutError):
         failure_stage = "network_error"
         # Release the claim for staff retry; deliberately never include provider body/secret in logs.
         supabase.table("payments").update({"status": payment.get("status") or "needs_review"}).eq("paystack_reference", reference).eq("restaurant_id", payment.get("restaurant_id")).eq("status", "refund_pending").execute()
@@ -795,9 +899,9 @@ async def expire_pending_transfer_accounts():
 
 @app.post("/admin/paystack/subaccount/{restaurant_id}")
 async def admin_create_paystack_subaccount(restaurant_id: str, request: Request):
-    admin_key = request.headers.get("X-Admin-Key")
-    if admin_key != os.getenv("ADMIN_API_KEY"):
-        return {"ok": False, "error": "unauthorized"}
+    denied = authorize_admin(request)
+    if denied:
+        return denied
 
     try:
         subaccount = await create_paystack_subaccount(restaurant_id)
@@ -809,14 +913,17 @@ async def admin_create_paystack_subaccount(restaurant_id: str, request: Request)
 
 @app.post("/admin/whatsapp/resync-catalog/{restaurant_id}")
 async def admin_resync_whatsapp_catalog(restaurant_id: str, request: Request):
-    if request.headers.get("X-Admin-Key") != os.getenv("ADMIN_API_KEY"):
-        return {"ok": False, "error": "unauthorized"}
+    denied = authorize_admin(request)
+    if denied:
+        return denied
     result = await resync_catalog_availability(restaurant_id, supabase)
     return {"ok": True, **result}
 
 
 @app.post("/webhook/delivery/{restaurant_id}")
 async def delivery_webhook(restaurant_id: str, request: Request):
+    if not _telegram_secret_ok(request):
+        return JSONResponse({"ok": False, "error": "forbidden"}, status_code=403)
     delivery_bot = delivery_bots.get(restaurant_id)
     if not delivery_bot:
         return {"ok": False, "error": "unknown restaurant"}
@@ -836,9 +943,9 @@ async def delivery_webhook(restaurant_id: str, request: Request):
 
 @app.post("/admin/reload-delivery-bots")
 async def reload_delivery_bots(request: Request):
-    admin_key = request.headers.get("X-Admin-Key")
-    if admin_key != os.getenv("ADMIN_API_KEY"):
-        return {"ok": False, "error": "unauthorized"}
+    denied = authorize_admin(request)
+    if denied:
+        return denied
 
     restaurants = supabase.table("restaurants")\
         .select("id, delivery_bot_token")\
@@ -852,7 +959,7 @@ async def reload_delivery_bots(request: Request):
         if rid not in delivery_bots:
             new_bot = Bot(token=token, default=DefaultBotProperties(parse_mode="HTML"))
             delivery_bots[rid] = new_bot
-            await new_bot.set_webhook(f"{FASTAPI_WEBHOOK_URL}/webhook/delivery/{rid}")
+            await new_bot.set_webhook(f"{FASTAPI_WEBHOOK_URL}/webhook/delivery/{rid}", **_webhook_secret_kwargs())
             logger.info(f"Registered new delivery bot for restaurant {rid}")
 
     removed = [rid for rid in delivery_bots if rid not in new_ids]
@@ -871,12 +978,47 @@ async def root():
     """Health check endpoint"""
     return {"status": f"Ok. Bot is running", "webhook": f"{FASTAPI_WEBHOOK_URL}/webhook"}
 
+async def prune_whatsapp_processed_messages():
+    """Delete processed WhatsApp message ids older than 30 days in batches."""
+    cutoff = (datetime.now(pytz.utc) - timedelta(days=30)).isoformat()
+    removed = 0
+    try:
+        for _ in range(20):  # hard cap: at most 20,000 rows per run
+            rows = supabase.table("whatsapp_processed_messages")\
+                .select("message_id")\
+                .lt("processed_at", cutoff)\
+                .limit(1000)\
+                .execute()
+            ids = [row.get("message_id") for row in (rows.data or []) if row.get("message_id")]
+            if not ids:
+                break
+            # PostgREST encodes filters in the URL, so delete in smaller chunks.
+            for start in range(0, len(ids), 100):
+                supabase.table("whatsapp_processed_messages")\
+                    .delete()\
+                    .in_("message_id", ids[start:start + 100])\
+                    .execute()
+            removed += len(ids)
+            if len(ids) < 1000:
+                break
+    except Exception:
+        logger.exception("Failed to prune whatsapp_processed_messages")
+    logger.info("Pruned %s WhatsApp processed message rows older than 30 days", removed)
+    return removed
+
+
 @app.on_event("startup")
 async def on_startup():
-    await bot.set_webhook(f"{FASTAPI_WEBHOOK_URL}/webhook")
+    await http_clients.start_shared_clients()
+    if not WHATSAPP_APP_SECRET:
+        logger.warning("WhatsApp signature verification disabled: WHATSAPP_APP_SECRET not set")
+    if not TELEGRAM_WEBHOOK_SECRET:
+        logger.warning("Telegram webhook secret verification disabled: TELEGRAM_WEBHOOK_SECRET not set")
+
+    await bot.set_webhook(f"{FASTAPI_WEBHOOK_URL}/webhook", **_webhook_secret_kwargs())
     await load_delivery_bots()
     for restaurant_id, dbot in delivery_bots.items():
-        await dbot.set_webhook(f"{FASTAPI_WEBHOOK_URL}/webhook/delivery/{restaurant_id}")
+        await dbot.set_webhook(f"{FASTAPI_WEBHOOK_URL}/webhook/delivery/{restaurant_id}", **_webhook_secret_kwargs())
         logger.info(f"Delivery bot webhook set for restaurant {restaurant_id}")
     print (f"Webhook set to {FASTAPI_WEBHOOK_URL}/webhook")
     asyncio.create_task(ping_n8n_periodically())
@@ -912,6 +1054,13 @@ async def on_startup():
         id='expiry_warnings'
     )
     scheduler.add_job(expire_pending_transfer_accounts, IntervalTrigger(minutes=5, timezone=pytz.timezone('Africa/Lagos')), id='expire_paystack_transfers', max_instances=1, coalesce=True)
+    scheduler.add_job(
+        prune_whatsapp_processed_messages,
+        CronTrigger(hour=3, minute=30, timezone=pytz.timezone('Africa/Lagos')),
+        id='prune_whatsapp_processed_messages',
+        max_instances=1,
+        coalesce=True,
+    )
     
     scheduler.start()
     logger.info("✅ Scheduler started")
@@ -928,6 +1077,8 @@ async def on_shutdown():
     for dbot in delivery_bots.values():
         await dbot.delete_webhook()
         await dbot.session.close()
+
+    await http_clients.close_shared_clients()
 
     # SHUTDOWN SCHEDULER
     scheduler.shutdown()

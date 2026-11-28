@@ -35,18 +35,20 @@ The application is an async Python service. It is deployed behind FastAPI webhoo
 
 | Route | Function |
 |---|---|
-| `POST /webhook` | Feeds updates from the shared Telegram bot into `dp`. |
-| `GET /webhook/whatsapp` | Meta webhook verification using `WHATSAPP_VERIFY_TOKEN`. |
-| `POST /webhook/whatsapp` | Passes Meta events to `handle_whatsapp_webhook`. Status-only events are ignored. |
+| `POST /webhook` | Feeds updates from the shared Telegram bot into `dp`. Verifies `X-Telegram-Bot-Api-Secret-Token` with `hmac.compare_digest` when `TELEGRAM_WEBHOOK_SECRET` is set; otherwise 403. |
+| `GET /webhook/whatsapp` | Meta webhook verification using `WHATSAPP_VERIFY_TOKEN`. Unchanged. |
+| `POST /webhook/whatsapp` | Verifies Meta's `X-Hub-Signature-256` over the raw request body with `WHATSAPP_APP_SECRET` (403 on missing/invalid signature), then passes Meta events to `handle_whatsapp_webhook`. Status-only events are ignored. Without the secret the route accepts requests as before. |
 | `POST /webhook/paystack` | Verifies Paystack HMAC, confirms Paystack payments idempotently, handles rejected transfers, notifies the kitchen, deducts stock, and sends a receipt. |
 | `GET /paystack/callback` | Simple browser confirmation page; it does not confirm a payment. |
-| `POST /webhook/delivery/{restaurant_id}` | Routes Telegram updates to a restaurant-specific delivery bot. |
+| `POST /webhook/delivery/{restaurant_id}` | Routes Telegram updates to a restaurant-specific delivery bot. Verifies the Telegram secret header when configured. |
 | `POST /admin/paystack/subaccount/{restaurant_id}` | Creates a Paystack subaccount; requires `X-Admin-Key`. |
 | `POST /admin/whatsapp/resync-catalog/{restaurant_id}` | Pushes mapped item availability and visibility to the tenant's Meta catalog; requires `X-Admin-Key`, and returns attempted/synced/failed counts, catalog id, request shape, retry attempts, visibility support, and up to five safe Meta errors. |
-| `POST /admin/reload-delivery-bots` | Loads/removes dedicated delivery bots; requires `X-Admin-Key`. |
+| `POST /admin/reload-delivery-bots` | Loads/removes dedicated delivery bots and re-registers new ones with the Telegram secret when configured; requires `X-Admin-Key`. |
+
+All three admin routes use `hmac.compare_digest` for `X-Admin-Key` and share an in-memory limiter: five failed attempts per client (first `X-Forwarded-For` value, otherwise `request.client.host`) per ten minutes return HTTP 429 with `Retry-After`. A correct key is never throttled and clears that client's failures.
 | `GET /` | Health response. |
 
-On startup the service sets webhooks, loads delivery bots, starts the scheduler, and starts an n8n heartbeat task. Scheduled work sends daily reports at 21:00 WAT, weekly reports Monday 08:00 WAT, expires subscriptions shortly after midnight, and sends expiry warnings at 09:00 WAT.
+On startup the service creates the shared outbound HTTP clients, logs a single warning for each unset optional webhook secret, sets the shared and dedicated Telegram webhooks (including `secret_token` when configured), loads delivery bots, starts the scheduler, and starts an n8n heartbeat task. Scheduled work sends daily reports at 21:00 WAT, weekly reports Monday 08:00 WAT, expires subscriptions shortly after midnight, sends expiry warnings at 09:00 WAT, and prunes WhatsApp processed-message ids at 03:30 WAT. On shutdown the shared clients are closed.
 
 ## Repository map
 
@@ -205,6 +207,8 @@ Runtime environment variables:
 | `SUPABASE_URL` | Required | Supabase project URL. |
 | `SUPABASE_SERVICE_KEY` | Required, secret | Supabase service-role key. |
 | `WHATSAPP_VERIFY_TOKEN` | Required to verify Meta's webhook | Must match the verification token configured in Meta. |
+| `WHATSAPP_APP_SECRET` | Optional, secret | Meta app secret from the Meta app dashboard. Used to verify `X-Hub-Signature-256` on `POST /webhook/whatsapp`, so the value must match the secret Meta signs with. When unset, verification is skipped, a single startup WARNING is logged, and webhooks are accepted exactly as before. |
+| `TELEGRAM_WEBHOOK_SECRET` | Optional, secret | Arbitrary secret chosen by the owner and supplied both to Telegram (as `secret_token` on every webhook registration) and in the `X-Telegram-Bot-Api-Secret-Token` header that Telegram sends. When unset, verification is skipped, a single startup WARNING is logged, and webhooks are accepted as before. |
 | `FASTAPI_WEBHOOK_URL` | Optional; defaults to `https://telegram-n8n-restaurant-bot.onrender.com` | Public application base URL, used for webhook/payment callback URLs. |
 | `TELEGRAM_BOT_USERNAME` | Required for the `/t/{public_code}` landing route; no `@` | Username used to build the table's Telegram deep link. |
 | `PUBLIC_BASE_URL` | Optional | Public base URL used by `generate_qr_codes.py --landing`; falls back to `FASTAPI_WEBHOOK_URL`. |
@@ -223,6 +227,12 @@ Runtime environment variables:
 | `CHOWLIN_HOST_PORT` | Optional; defaults to `8001` | Host port published by Docker Compose; container port remains `8001`. |
 
 The old standalone `boted.py` and helper scripts mention `BOT_TOKEN` and `KITCHEN_CHAT_ID`; they are not part of the current Docker Compose runtime. Do not add them unless deploying those scripts separately.
+
+## Hardening operations
+
+- `http_clients.py` owns three process-wide `httpx.AsyncClient` instances: Meta Graph, Paystack, and n8n. They are created in `main.on_startup()` and closed in `main.on_shutdown()`, with connect/read/write/pool timeouts of 5/15/10/5 seconds and bounded connection pools. Meta media downloads and PDF uploads use a longer per-request timeout. Tests can inject fakes with `set_meta_client()`, `set_paystack_client()` and `set_n8n_client()`; the n8n heartbeat uses a 5-second total timeout and is best-effort. `call_with_retry_after()` in `bot.py` is the shared Telegram flood-control helper for kitchen tickets, the kitchen board send/edit, and rush alerts: it waits the requested `retry_after` (capped at 10 seconds), retries once, then logs and continues without changing board behaviour otherwise.
+- `prune_whatsapp_processed_messages()` runs daily at 03:30 WAT. It selects 1,000 rows at a time where `processed_at` (the timestamp column from migration 011) is older than 30 days, deletes them in chunks of 100 to stay within PostgREST URL limits, caps a run at 20,000 rows, and logs the number removed.
+- Migration 018 (`018_Add_Performance_Indexes.sql`) is additive and idempotent: only non-unique `CREATE INDEX IF NOT EXISTS` statements for the hot lookup predicates in the audit. It adds no data changes and does not use `CONCURRENTLY`.
 
 WhatsApp restaurant credentials are stored per tenant in `restaurants`: `whatsapp_phone_number_id`, `whatsapp_business_account_id`, and `whatsapp_access_token`.
 

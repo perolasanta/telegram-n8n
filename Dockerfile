@@ -8,7 +8,7 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY main.py bot.py reports.py receipt_generator.py whatsapp.py whatsapp_state.py paystack_transfer.py ./
+COPY main.py bot.py reports.py receipt_generator.py whatsapp.py whatsapp_state.py paystack_transfer.py http_clients.py ./
 COPY scripts/ ./scripts/
 
 EXPOSE 8001

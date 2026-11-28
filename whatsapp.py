@@ -20,6 +20,8 @@ import unicodedata
 import httpx
 from aiogram.types import BufferedInputFile
 
+import http_clients
+
 from whatsapp_state import WhatsAppState
 from receipt_generator import generate_receipt_pdf
 from bot import (
@@ -335,14 +337,14 @@ async def send_stock_conflict_to_kitchen(bot, restaurant, data, from_number, ima
 
 
 async def send_whatsapp_message(phone_number_id: str, token: str, to: str, payload: dict):
-    async with httpx.AsyncClient() as client:
-        response = await client.post(
-            f"{GRAPH_API}/{phone_number_id}/messages",
-            headers={"Authorization": f"Bearer {token}"},
-            json={"messaging_product": "whatsapp", "recipient_type": "individual", "to": to, **payload},
-        )
-        response.raise_for_status()
-        return response.json()
+    client = http_clients.get_meta_client()
+    response = await client.post(
+        f"{GRAPH_API}/{phone_number_id}/messages",
+        headers={"Authorization": f"Bearer {token}"},
+        json={"messaging_product": "whatsapp", "recipient_type": "individual", "to": to, **payload},
+    )
+    response.raise_for_status()
+    return response.json()
 
 
 async def send_text(phone_number_id, token, to, text):
@@ -531,15 +533,16 @@ async def send_payment_options(phone_number_id, token, to, restaurant: dict, sta
 
 async def send_whatsapp_document(phone_number_id: str, token: str, to: str, content: bytes, filename: str, caption: str):
     """Upload a document to Meta, then send it to a WhatsApp customer."""
-    async with httpx.AsyncClient() as client:
-        upload = await client.post(
-            f"{GRAPH_API}/{phone_number_id}/media",
-            headers={"Authorization": f"Bearer {token}"},
-            data={"messaging_product": "whatsapp", "type": "application/pdf"},
-            files={"file": (filename, content, "application/pdf")},
-        )
-        upload.raise_for_status()
-        media_id = upload.json()["id"]
+    client = http_clients.get_meta_client()
+    upload = await client.post(
+        f"{GRAPH_API}/{phone_number_id}/media",
+        headers={"Authorization": f"Bearer {token}"},
+        data={"messaging_product": "whatsapp", "type": "application/pdf"},
+        files={"file": (filename, content, "application/pdf")},
+        timeout=http_clients.MEDIA_TIMEOUT,
+    )
+    upload.raise_for_status()
+    media_id = upload.json()["id"]
     await send_whatsapp_message(phone_number_id, token, to, {
         "type": "document",
         "document": {"id": media_id, "filename": filename, "caption": caption},
@@ -583,7 +586,7 @@ async def sync_catalog_item_availability(
         "id": retailer_id, "availability": availability, "visibility": visibility,
     }}
     try:
-        async with httpx.AsyncClient() as client:
+        async with http_clients.meta_client() as client:
             response = await client.post(
                 f"{GRAPH_API}/{catalog_id}/items_batch",
                 headers={"Authorization": f"Bearer {token}"},
@@ -617,7 +620,7 @@ async def sync_catalog_item_availability(
         logging.warning("Catalog visibility update rejected; retrying availability only: http_status=%s meta_error_code=%s meta_error_message=%s",
                         getattr(response, "status_code", None), meta.get("code"), meta.get("message"))
         try:
-            async with httpx.AsyncClient() as client:
+            async with http_clients.meta_client() as client:
                 retry = await client.post(
                     f"{GRAPH_API}/{catalog_id}/items_batch", headers={"Authorization": f"Bearer {token}"},
                     data={"item_type": "PRODUCT_ITEM", "allow_upsert": "false", "requests": json.dumps([{"method": "UPDATE", "data": {
@@ -688,7 +691,7 @@ async def resync_catalog_availability(restaurant_id: str, supabase) -> dict:
             for attempt_number, attempt_requests in ((1, requests), (2, [{"method": r["method"], "data": {k: v for k, v in r["data"].items() if k != "visibility"}} for r in requests])):
                 shape = catalog_request_shape(catalog_id, attempt_requests, False)
                 try:
-                    async with httpx.AsyncClient() as client:
+                    async with http_clients.meta_client() as client:
                         response = await client.post(f"{GRAPH_API}/{catalog_id}/items_batch", headers={"Authorization": f"Bearer {token}"}, data={"item_type": "PRODUCT_ITEM", "allow_upsert": "false", "requests": json.dumps(attempt_requests)})
                         response.raise_for_status()
                         attempts.append({"attempt": attempt_number, "fields_sent": list(attempt_requests[0]["data"]), "http_status": response.status_code, "ok": True, "meta_error_code": None, "error_subcode": None, "error_user_msg": None})
@@ -2467,10 +2470,18 @@ async def start_instant_transfer(state, restaurant, from_number, customer_name):
 
 
 async def download_whatsapp_media(media_id: str, token: str) -> tuple[bytes, str]:
-    async with httpx.AsyncClient() as client:
-        meta = await client.get(f"{GRAPH_API}/{media_id}", headers={"Authorization": f"Bearer {token}"})
+    async with http_clients.meta_client() as client:
+        meta = await client.get(
+            f"{GRAPH_API}/{media_id}",
+            headers={"Authorization": f"Bearer {token}"},
+            timeout=http_clients.MEDIA_TIMEOUT,
+        )
         meta.raise_for_status()
-        media = await client.get(meta.json()["url"], headers={"Authorization": f"Bearer {token}"})
+        media = await client.get(
+            meta.json()["url"],
+            headers={"Authorization": f"Bearer {token}"},
+            timeout=http_clients.MEDIA_TIMEOUT,
+        )
         media.raise_for_status()
         return media.content, meta.json().get("mime_type", "image/jpeg")
 
