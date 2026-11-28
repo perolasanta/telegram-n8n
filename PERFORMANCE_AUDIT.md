@@ -209,3 +209,5 @@ not imported by runtime. Synchronous file/CPU work is ReportLab at
 Production base-schema indexes/query plans, Supabase pool limits and latency,
 external API limits/latency, proxy timeouts, deployed replica count, and whether
 other infrastructure already owns scheduling are not knowable from this source.
+
+## End
