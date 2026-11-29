@@ -8,6 +8,7 @@ os.environ.setdefault("SUPABASE_URL", "https://example.supabase.co")
 os.environ.setdefault("SUPABASE_SERVICE_KEY", "test-service-key")
 
 import whatsapp
+from paystack_transfer import PaystackAmountMismatch
 
 
 DETAILS = {
@@ -17,28 +18,54 @@ DETAILS = {
 }
 
 
-class InsertQuery:
-    def __init__(self, fail=False):
-        self.fail = fail
-        self.values = None
+class Result:
+    def __init__(self, data=None):
+        self.data = data or []
+
+
+class Query:
+    def __init__(self, db, table):
+        self.db = db
+        self.table = table
+        self.op = None
 
     def insert(self, values):
-        self.values = values
+        self.op = "insert"
+        self.db.inserts.append(values)
+        return self
+
+    def update(self, values):
+        self.op = "update"
+        self.db.updates.append(values)
+        return self
+
+    def select(self, fields):
+        return self
+
+    def eq(self, *_args):
+        return self
+
+    def limit(self, _count):
         return self
 
     def execute(self):
-        if self.fail:
+        if self.op == "insert" and self.db.fail_insert:
             raise RuntimeError("database unavailable")
-        return object()
+        if self.op == "update" and self.db.fail_update:
+            raise RuntimeError("database unavailable")
+        return Result()
 
 
 class FakeDB:
-    def __init__(self, fail=False):
-        self.insert_query = InsertQuery(fail)
+    def __init__(self, fail_insert=False, fail_update=False):
+        self.fail_insert = fail_insert
+        self.fail_update = fail_update
+        self.inserts = []
+        self.updates = []
 
     def table(self, name):
         assert name == "payments"
-        return self.insert_query
+        return Query(self, name)
 
 
 class FakeState:
@@ -68,31 +95,46 @@ class InstantTransferSetupTests(unittest.IsolatedAsyncioTestCase):
         state = FakeState(db)
         order = {"id": "order-1", "total_amount": "125.50"}
         with patch.object(whatsapp, "create_order_in_db", AsyncMock(return_value=("order-1", order))), \
-             patch.object(whatsapp, "create_transfer_charge", AsyncMock(return_value=charge_result)), \
+             patch.object(whatsapp, "create_transfer_charge", AsyncMock(return_value=charge_result)) as charge, \
              patch.object(whatsapp, "cancel_pending_order", AsyncMock()) as cancel, \
              patch.object(whatsapp, "send_text", AsyncMock()) as send:
             await whatsapp.start_instant_transfer(state, self.restaurant, "2348012345678", "Customer")
-        return state, cancel, send
+        return state, cancel, send, charge
 
     async def test_persist_failure_cancels_and_sends_setup_message(self):
-        _, cancel, send = await self._run(FakeDB(fail=True), DETAILS)
+        _, cancel, send, _ = await self._run(FakeDB(fail_insert=True), DETAILS)
         cancel.assert_awaited_once()
         text = send.await_args.args[-1]
         self.assertIn("Something went wrong while setting up your transfer", text)
         self.assertNotIn("isn't available right now", text)
 
     async def test_charge_failure_sends_unavailable_message(self):
-        _, cancel, send = await self._run(FakeDB(), None)
+        _, cancel, send, _ = await self._run(FakeDB(), None)
         cancel.assert_awaited_once()
         self.assertIn("Instant transfer isn't available right now", send.await_args.args[-1])
 
     async def test_success_persists_payment_and_sends_account_details(self):
         db = FakeDB()
-        _, cancel, send = await self._run(db, DETAILS)
+        _, cancel, send, _ = await self._run(db, DETAILS)
         cancel.assert_not_awaited()
-        self.assertEqual(db.insert_query.values["restaurant_id"], "restaurant-1")
-        self.assertEqual(db.insert_query.values["paystack_reference"], DETAILS["reference"])
+        self.assertEqual(db.inserts[0]["restaurant_id"], "restaurant-1")
+        self.assertEqual(db.inserts[0]["paystack_reference"], "order-1")
+        self.assertEqual(db.updates[0]["account_number"], DETAILS["account_number"])
         self.assertIn(DETAILS["account_number"], send.await_args.args[-1])
+
+    async def test_amount_mismatch_never_calls_charge_and_cancels(self):
+        db = FakeDB()
+        state = FakeState(db)
+        order = {"id": "order-1", "total_amount": "125.50"}
+        with patch.object(whatsapp, "create_order_in_db", AsyncMock(return_value=("order-1", order))), \
+             patch.object(whatsapp, "create_transfer_charge", AsyncMock(side_effect=PaystackAmountMismatch("wrong"))) as charge, \
+             patch.object(whatsapp, "cancel_pending_order", AsyncMock()) as cancel, \
+             patch.object(whatsapp, "send_text", AsyncMock()) as send:
+            await whatsapp.start_instant_transfer(state, self.restaurant, "2348012345678", "Customer")
+        charge.assert_awaited_once()
+        cancel.assert_awaited_once()
+        self.assertEqual(send.await_args.args[-1], "We could not start this payment. Please try another payment method.")
+        self.assertFalse(db.updates)
 
 
 if __name__ == "__main__":

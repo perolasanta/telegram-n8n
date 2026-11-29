@@ -46,7 +46,7 @@ from bot import (
     HELD_RECEIPT_METHODS,
 )
 from paystack_transfer import (
-    PaystackCharge,
+    PaystackAmountMismatch,
     build_order_status_text,
     build_payment_breakdown_text,
     compute_paystack_charge,
@@ -2425,10 +2425,18 @@ async def start_paystack_payment(state, restaurant, from_number, customer_name, 
         # WhatsApp has no verified email field. This documented deterministic placeholder meets Paystack's required email input.
         email = f"{''.join(character for character in from_number if character.isdigit())}@chowlin.ng"
         charge = compute_paystack_charge(total, "card", restaurant.get("commission_percentage"))
-        payment_url = await create_paystack_payment_link(order_id, charge, email, restaurant["paystack_subaccount_code"])
+        # Persist before the initialize call so the sent kobo can be asserted.
         state.supabase.table("payments").insert({"order_id": order_id, "restaurant_id": restaurant["id"], **payment_amount_fields(charge), "provider": "Paystack", "status": "pending", "provider_reference": order_id, "paystack_reference": order_id, "paystack_subaccount_code": restaurant["paystack_subaccount_code"], "channel": "card"}).execute()
+        payment_url = await create_paystack_payment_link(
+            order_id, charge, email, restaurant["paystack_subaccount_code"],
+            db=state.supabase, restaurant_id=restaurant["id"], channel="whatsapp",
+        )
         await send_text(restaurant["whatsapp_phone_number_id"], restaurant["whatsapp_access_token"], from_number, f"✅ Order #{order_id[:8]} is pending payment.\n{build_payment_breakdown_text(charge, 'whatsapp')}\n\nComplete payment here:\n{truncate(payment_url, 2500)}\n\nWe'll confirm payment and send your order to the kitchen.\n\nReply MENU for options.")
         await clear_keeping_table_binding(state)
+    except PaystackAmountMismatch:
+        # The assertion logged the ERROR and no initialize request was sent.
+        await cancel_pending_order(shared_bot, order_id, customer_contact=from_number, restaurant_id=restaurant["id"], allow_unconfirmed_online=True)
+        await send_text(restaurant["whatsapp_phone_number_id"], restaurant["whatsapp_access_token"], from_number, "We could not start this payment. Please try another payment method.")
     except Exception:
         logging.exception("WhatsApp Paystack setup failed")
         await send_text(restaurant["whatsapp_phone_number_id"], restaurant["whatsapp_access_token"], from_number, "❌ Could not create a Paystack payment link. Please choose another payment method.")
@@ -2449,22 +2457,36 @@ async def start_instant_transfer(state, restaurant, from_number, customer_name):
         return
     email = f"{''.join(ch for ch in from_number if ch.isdigit())}@chowlin.ng"
     order = {**(order or {}), "id": order_id, "total_amount": (order or {}).get("total_amount") or (await state.get_data()).get("total_price"), "restaurant_id": rid, "order_channel": channel}
+    charge = compute_paystack_charge(money(order.get("total_amount")), "transfer", restaurant.get("commission_percentage"))
     try:
-        details = await create_transfer_charge(order, restaurant, email)
+        # Insert before the Charge call: the assertion compares against this row.
+        state.supabase.table("payments").insert({"order_id": order_id, "restaurant_id": rid, **payment_amount_fields(charge), "provider": "Paystack", "status": "pending", "provider_reference": order_id, "paystack_reference": order_id, "paystack_subaccount_code": restaurant["paystack_subaccount_code"], "channel": "transfer"}).execute()
     except Exception:
-        logging.exception("Instant transfer setup failed stage=charge_creation_failed channel=%s restaurant_id=%s order_id=%s paystack_reference=%s", channel, rid, order_id, None)
+        logging.exception("Instant transfer setup failed stage=persist_payment_failed channel=%s restaurant_id=%s order_id=%s paystack_reference=%s", channel, rid, order_id, order_id)
+        await cancel_pending_order(shared_bot, order_id, customer_contact=from_number, restaurant_id=rid, allow_unconfirmed_online=True)
+        await send_text(restaurant["whatsapp_phone_number_id"], restaurant["whatsapp_access_token"], from_number, "Something went wrong while setting up your transfer. Please try again or choose another payment method.")
+        return
+    try:
+        details = await create_transfer_charge(order, restaurant, email, state.supabase, charge=charge)
+    except PaystackAmountMismatch:
+        # The assertion logged the ERROR; no Charge request was sent.
+        await cancel_pending_order(shared_bot, order_id, customer_contact=from_number, restaurant_id=rid, allow_unconfirmed_online=True)
+        await send_text(restaurant["whatsapp_phone_number_id"], restaurant["whatsapp_access_token"], from_number, "We could not start this payment. Please try another payment method.")
+        return
+    except Exception:
+        logging.exception("Instant transfer setup failed stage=charge_creation_failed channel=%s restaurant_id=%s order_id=%s paystack_reference=%s", channel, rid, order_id, order_id)
     if not details:
-        logging.error("Instant transfer setup failed stage=charge_creation_failed channel=%s restaurant_id=%s order_id=%s paystack_reference=%s", channel, rid, order_id, None)
+        logging.error("Instant transfer setup failed stage=charge_creation_failed channel=%s restaurant_id=%s order_id=%s paystack_reference=%s", channel, rid, order_id, order_id)
         await cancel_pending_order(shared_bot, order_id, customer_contact=from_number, restaurant_id=rid, allow_unconfirmed_online=True)
         await state.set_state("waiting_for_payment_method")
         await send_text(restaurant["whatsapp_phone_number_id"], restaurant["whatsapp_access_token"], from_number, "Instant transfer isn't available right now, please choose another payment method")
         return
-    total = money(order.get("total_amount"))
-    charge = details.get("charge") if isinstance(details, dict) else None
-    if not isinstance(charge, PaystackCharge):
-        charge = compute_paystack_charge(total, "transfer", restaurant.get("commission_percentage"))
     try:
-        state.supabase.table("payments").insert({"order_id": order_id, "restaurant_id": rid, **payment_amount_fields(charge), "provider": "Paystack", "status": "pending", "provider_reference": details["reference"], "paystack_reference": details["reference"], "paystack_subaccount_code": restaurant["paystack_subaccount_code"], "account_number": details["account_number"], "account_name": details["account_name"], "bank_name": details["bank_name"], "expires_at": details["expires_at"], "channel": "transfer"}).execute()
+        state.supabase.table("payments").update({
+            "provider_reference": details["reference"], "paystack_reference": details["reference"],
+            "account_number": details["account_number"], "account_name": details["account_name"],
+            "bank_name": details["bank_name"], "expires_at": details["expires_at"],
+        }).eq("order_id", order_id).eq("restaurant_id", rid).eq("channel", "transfer").execute()
     except Exception:
         logging.exception("Instant transfer setup failed stage=persist_payment_failed channel=%s restaurant_id=%s order_id=%s paystack_reference=%s", channel, rid, order_id, details.get("reference"))
         await cancel_pending_order(shared_bot, order_id, customer_contact=from_number, restaurant_id=rid, allow_unconfirmed_online=True)

@@ -14,8 +14,8 @@ import main
 
 REF = "1f2d3c4b-0000-4000-8000-000000000001"
 CHARGED_PAYMENT = {
-    "charged_amount": "1015.23", "amount": "1015.23", "order_total": "1000.00",
-    "fee": "15.23", "commission": "0.00", "status": "pending",
+    "charged_amount": "1016", "amount": "1016", "order_total": "1000.00",
+    "fee": "15.24", "commission": "0.00", "status": "pending",
     "channel": "card", "restaurant_id": "restaurant-1",
 }
 
@@ -126,7 +126,7 @@ class ChargedAmountVerificationTests(unittest.IsolatedAsyncioTestCase):
         return result, db, target_bot, kitchen, log_error, log_warning
 
     async def test_charged_amount_confirms_without_alert_and_one_kitchen_notification(self):
-        result, db, target_bot, kitchen, _, _ = await self._run(CHARGED_PAYMENT, 101523)
+        result, db, target_bot, kitchen, _, _ = await self._run(CHARGED_PAYMENT, 101600)
         self.assertEqual(result, {"status": "ok"})
         target_bot.send_message.assert_not_awaited()
         kitchen.assert_awaited_once()
@@ -156,7 +156,7 @@ class ChargedAmountVerificationTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_status_check_uses_charged_amount(self):
         result, db, target_bot, kitchen, _, _ = await self._run(
-            CHARGED_PAYMENT, 101523, source="telegram_status"
+            CHARGED_PAYMENT, 101600, source="telegram_status"
         )
         self.assertEqual(result, {"status": "ok"})
         target_bot.send_message.assert_not_awaited()
@@ -164,8 +164,8 @@ class ChargedAmountVerificationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(db.order_status, "confirmed")
 
     async def test_instant_transfer_flow_confirms_with_charged_amount(self):
-        transfer = {**CHARGED_PAYMENT, "channel": "transfer", "charged_amount": "7918.79", "amount": "7918.79"}
-        result, db, target_bot, kitchen, _, _ = await self._run(transfer, 791879)
+        transfer = {**CHARGED_PAYMENT, "channel": "transfer", "charged_amount": "7919", "amount": "7919"}
+        result, db, target_bot, kitchen, _, _ = await self._run(transfer, 791900)
         self.assertEqual(result, {"status": "ok"})
         target_bot.send_message.assert_not_awaited()
         kitchen.assert_awaited_once()
@@ -194,7 +194,7 @@ class ChargedAmountVerificationTests(unittest.IsolatedAsyncioTestCase):
              patch.object(main, "http_clients", SimpleNamespace(get_paystack_client=lambda: RefundClient())):
             result = await main.refund_paystack_payment(REF)
         self.assertEqual(result, {"status": "ok"})
-        self.assertIn("₦1,015", notify.await_args.args[-1])
+        self.assertIn("₦1,016", notify.await_args.args[-1])
 
 
 if __name__ == "__main__":

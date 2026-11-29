@@ -40,6 +40,10 @@ FEE_CONFIG: dict[str, dict[str, Decimal]] = {
 KOBO = Decimal("0.01")
 
 
+class PaystackAmountMismatch(RuntimeError):
+    """The kobo about to be sent differs from the stored payment row amount."""
+
+
 @dataclass(frozen=True)
 class PaystackCharge:
     """Money for one Paystack charge: Decimal naira plus the kobo sent to Paystack."""
@@ -115,6 +119,21 @@ def _gross_up(order_total: Decimal, channel: str) -> Decimal:
     raise ArithmeticError("Could not gross up Paystack charge to the order total")
 
 
+def _round_up_whole_naira(order_total: Decimal, channel: str) -> Decimal:
+    """Gross up, round A up to the next whole naira, then re-verify with fee(A).
+
+    The kobo-precise gross-up can land just under the order total after the
+    ceiling rounding near the ₦2,500 waiver boundary, so keep moving in whole
+    naira steps until the real fee function leaves at least the order total.
+    """
+    amount = _gross_up(order_total, channel).quantize(Decimal("1"), rounding=ROUND_CEILING)
+    for _ in range(100000):
+        if amount - paystack_fee(amount, channel) >= order_total:
+            return amount
+        amount += Decimal("1")
+    raise ArithmeticError("Could not round Paystack charge up to a whole naira")
+
+
 def compute_paystack_charge(order_total_decimal: Any, channel: str,
                             commission_percentage: Any = None) -> PaystackCharge:
     """One shared money calculation for card and instant-transfer checkouts."""
@@ -122,11 +141,14 @@ def compute_paystack_charge(order_total_decimal: Any, channel: str,
     total = _round_kobo(_as_decimal(order_total_decimal))
     percentage = _as_decimal(commission_percentage)
     commission = _round_kobo(total * percentage / Decimal("100"))
-    charged_amount = _gross_up(total, key)
+    charged_amount = _round_up_whole_naira(total, key)
     fee = paystack_fee(charged_amount, key)
     fee_kobo = int((fee * 100).to_integral_value())
     commission_kobo = int((commission * 100).to_integral_value())
-    transaction_charge_kobo = fee_kobo + commission_kobo
+    # Main account keeps the whole-naira top-up plus commission. The subaccount
+    # consequently settles exactly order_total - commission.
+    transaction_charge = _round_kobo(charged_amount - total + commission)
+    transaction_charge_kobo = int((transaction_charge * 100).to_integral_value())
     subaccount_share_kobo = int((charged_amount * 100).to_integral_value()) - transaction_charge_kobo
     if subaccount_share_kobo != int((total * 100).to_integral_value()) - commission_kobo:
         raise ArithmeticError("Paystack split does not leave the order total for the subaccount")
@@ -147,6 +169,65 @@ def compute_paystack_charge(order_total_decimal: Any, channel: str,
     )
 
 
+def _stored_charged_amount_kobo(db, reference: Any, restaurant_id: Any = None,
+                                 flow: str | None = None) -> int | None:
+    """Read the amount persisted on the payment row, tenant-scoped when possible."""
+    query = db.table("payments").select("charged_amount, amount").eq(
+        "paystack_reference", str(reference)
+    )
+    if restaurant_id is not None:
+        query = query.eq("restaurant_id", restaurant_id)
+    if flow is not None:
+        query = query.eq("channel", flow)
+    rows = (query.limit(1).execute().data or [])
+    if not rows:
+        return None
+    row = rows[0]
+    for candidate in (row.get("charged_amount"), row.get("amount")):
+        if candidate is None:
+            continue
+        try:
+            return int((Decimal(str(candidate)) * 100).to_integral_value())
+        except (ArithmeticError, TypeError, ValueError):
+            continue
+    return None
+
+
+def assert_paystack_amount(db, reference: Any, charge: PaystackCharge, *,
+                           restaurant_id: Any = None, customer_channel: str = "telegram",
+                           flow: str = "card") -> None:
+    """Fail closed unless the kobo we are about to send equals the stored amount.
+
+    Every Paystack initialize/charge call goes through here first. The single INFO
+    line per start carries only ids and money, never credentials or provider data.
+    """
+    amount_kobo = charge.charged_amount_kobo
+    stored_kobo = _stored_charged_amount_kobo(db, reference, restaurant_id, flow)
+    if stored_kobo != amount_kobo:
+        logging.error(
+            "Paystack amount assertion failed order_id=%s restaurant_id=%s channel=%s "
+            "flow=%s amount_kobo_sent=%s stored_kobo=%s",
+            reference, restaurant_id, customer_channel, flow, amount_kobo, stored_kobo,
+        )
+        raise PaystackAmountMismatch(
+            f"Paystack amount {amount_kobo} kobo does not match stored {stored_kobo} kobo"
+        )
+    logging.info(
+        "Paystack payment start order_id=%s order_total=%s fee=%s charged_amount=%s "
+        "transaction_charge=%s amount_kobo_sent=%s channel=%s flow=%s",
+        reference, charge.order_total, charge.paystack_fee, charge.charged_amount,
+        charge.transaction_charge, amount_kobo, customer_channel, flow,
+    )
+
+
+def _naira_text(value: Any) -> str:
+    """Whole naira without decimals; keep kobo only when the value has kobo."""
+    amount = _as_decimal(value)
+    if amount == amount.to_integral_value():
+        return f"{int(amount):,}"
+    return f"{amount:,.2f}"
+
+
 def payment_amount_fields(charge: PaystackCharge) -> dict[str, str]:
     """The money columns written with every new Paystack payment row."""
     return {
@@ -161,11 +242,12 @@ def payment_amount_fields(charge: PaystackCharge) -> dict[str, str]:
 def build_payment_breakdown_text(charge: PaystackCharge, channel: str = "telegram") -> str:
     """Customer-visible breakdown; figures always come from the shared charge."""
     heading = "<b>Payment breakdown</b>" if channel == "telegram" else "Payment breakdown"
+    processing_fee = charge.charged_amount - charge.order_total
     return (
         f"{heading}\n"
-        f"Order total: ₦{charge.order_total:,.2f}\n"
-        f"Payment processing fee (Paystack): ₦{charge.paystack_fee:,.2f}\n"
-        f"Total to pay: ₦{charge.charged_amount:,.2f}"
+        f"Order total: ₦{_naira_text(charge.order_total)}\n"
+        f"Payment processing fee (Paystack): ₦{_naira_text(processing_fee)}\n"
+        f"Total to pay: ₦{_naira_text(charge.charged_amount)}"
     )
 
 
@@ -203,13 +285,13 @@ def build_order_status_text(order: dict, payment: dict | None, channel: str) -> 
                         f"Payment is still pending. Bank: {payment.get('bank_name') or ''}\n"
                         f"Account name: {payment.get('account_name') or ''}\n"
                         f"Account number: {payment.get('account_number') or ''}\n"
-                        f"Amount: ₦{Decimal(str(payment.get('charged_amount') or payment.get('amount') or 0)):,.2f}.{remaining} "
+                        f"Amount: ₦{_naira_text(payment.get('charged_amount') or payment.get('amount') or 0)}.{remaining} "
                         f"{transfer_customer_wording(channel)}"
                     )
                 return (
                     f"Payment is still pending. Bank: {payment.get('bank_name') or 'your transfer bank'}; "
                     f"account: {payment.get('account_name') or ''} {payment.get('account_number') or ''}; "
-                    f"amount ₦{Decimal(str(payment.get('charged_amount') or payment.get('amount') or 0)):,.2f}.{remaining} "
+                    f"amount ₦{_naira_text(payment.get('charged_amount') or payment.get('amount') or 0)}.{remaining} "
                     f"{transfer_customer_wording(channel)}"
                 )
             return "Your payment is still pending."
@@ -307,16 +389,18 @@ def parse_transfer_response(result: dict) -> dict | None:
     }
 
 
-async def create_transfer_charge(order: dict, restaurant: dict, customer_email: str,
-                                 expiry_minutes: int = 30) -> dict | None:
+async def create_transfer_charge(order: dict, restaurant: dict, customer_email: str, db,
+                                 expiry_minutes: int = 30,
+                                 charge: PaystackCharge | None = None) -> dict | None:
     """Create a temporary account. A timeout is reconciled once, never retried."""
     secret = os.getenv("PAYSTACK_SECRET_KEY")
     channel = str(order.get("order_channel") or order.get("channel") or "unknown")
     try:
-        charge = compute_paystack_charge(
-            order.get("total_amount", order.get("amount")), "transfer",
-            restaurant.get("commission_percentage"),
-        )
+        if charge is None:
+            charge = compute_paystack_charge(
+                order.get("total_amount", order.get("amount")), "transfer",
+                restaurant.get("commission_percentage"),
+            )
         payload = build_transfer_charge_payload(order, restaurant, customer_email, expiry_minutes, charge)
     except (ValueError, ArithmeticError, TypeError) as exc:
         stage = "missing_subaccount" if not restaurant.get("paystack_subaccount_code") else "invalid_amount"
@@ -327,6 +411,12 @@ async def create_transfer_charge(order: dict, restaurant: dict, customer_email: 
         logging.error("Paystack transfer failed stage=paystack_secret_missing channel=%s restaurant_id=%s order_id=%s paystack_reference=%s", channel, restaurant.get("id"), order.get("id"), reference)
         return None
     headers = {"Authorization": f"Bearer {secret}", "Content-Type": "application/json"}
+    # Fail closed before the only POST: the amount must come from the shared
+    # charge and match the row the confirmation check will compare against.
+    assert_paystack_amount(
+        db, reference, charge, restaurant_id=restaurant.get("id"),
+        customer_channel=channel, flow="transfer",
+    )
     try:
         client = http_clients.get_paystack_client()
         response = await client.post(

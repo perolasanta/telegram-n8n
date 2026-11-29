@@ -5,6 +5,7 @@ from bot import (
     bot,
     dp,
     supabase,
+    ADMIN_TELEGRAM_ID,
     delivery_bots,
     load_delivery_bots,
     create_paystack_subaccount,
@@ -39,7 +40,7 @@ from datetime import datetime, timedelta
 from decimal import Decimal
 from reports import generate_daily_report_for_window, generate_weekly_report, get_daily_report_window
 from whatsapp import handle_whatsapp_webhook, is_whatsapp_addon_active, make_table_token, resync_catalog_availability
-from paystack_transfer import build_order_status_text, transfer_customer_wording
+from paystack_transfer import build_order_status_text, paystack_fee, transfer_customer_wording
 
 import httpx
 import http_clients
@@ -64,6 +65,10 @@ app = FastAPI(title="Telegram Bot webservice", version= "1.0.0",
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
+
+# Owner-facing fee drift alerts are throttled in memory: one per method per day.
+FEE_DRIFT_ALERT_WINDOW_SECONDS = 24 * 60 * 60
+_fee_drift_alerted_at: dict[str, float] = {}
 
 scheduler = AsyncIOScheduler(timezone = pytz.timezone("Africa/Lagos"))
 
@@ -672,6 +677,87 @@ async def paystack_webhook(request: Request):
         return JSONResponse({"status": "error"}, status_code=500)
 
 
+def _optional_kobo(value) -> int | None:
+    """Read an optional Paystack kobo field defensively; never trust its type."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError, ArithmeticError):
+        return None
+
+
+def _paystack_added_fee_note(data: dict, paid_kobo, flow: str) -> dict | None:
+    """Spot Paystack charging roughly one fee above its own requested amount."""
+    requested = _optional_kobo(data.get("requested_amount"))
+    fees = _optional_kobo(data.get("fees"))
+    if requested is None and fees is not None and paid_kobo is not None:
+        requested = paid_kobo - fees
+    if requested is None or paid_kobo is None or paid_kobo <= requested:
+        return None
+    extra = paid_kobo - requested
+    # "About the fee" allows rounding and a small pricing difference.
+    tolerance = 200  # kobo
+    fee_on_requested = int((paystack_fee(Decimal(requested) / 100, flow) * 100).to_integral_value())
+    fee_on_paid = int((paystack_fee(Decimal(paid_kobo) / 100, flow) * 100).to_integral_value())
+    looks_like_fee = (
+        abs(extra - fee_on_requested) <= tolerance
+        or abs(extra - fee_on_paid) <= tolerance
+        or (fees is not None and abs(extra - fees) <= tolerance)
+    )
+    if not looks_like_fee:
+        return None
+    return {
+        "requested_kobo": requested,
+        "extra_kobo": extra,
+        "note": (
+            f"Paystack added ₦{Decimal(extra) / 100:,.2f} on top of the requested amount. "
+            "Check the Paystack dashboard fee settings."
+        ),
+    }
+
+
+async def _check_paystack_fee_drift(data: dict, payment: dict, order_id: str,
+                                    channel: str, flow: str) -> None:
+    """Tell the platform owner once/day/method if Paystack's fee changed."""
+    try:
+        actual_kobo = _optional_kobo(data.get("fees"))
+        stored_fee = payment.get("fee")
+        if actual_kobo is None or stored_fee is None:
+            return
+        computed_kobo = int((Decimal(str(stored_fee)) * 100).to_integral_value())
+        if abs(actual_kobo - computed_kobo) <= 100:
+            return
+        now = time.monotonic()
+        previous = _fee_drift_alerted_at.get(flow)
+        if previous is not None and now - previous < FEE_DRIFT_ALERT_WINDOW_SECONDS:
+            return
+        _fee_drift_alerted_at[flow] = now
+        logger.warning(
+            "Paystack fee differs from configured rate order_id=%s channel=%s method=%s "
+            "computed_fee_kobo=%s actual_fee_kobo=%s",
+            order_id, channel, flow, computed_kobo, actual_kobo,
+        )
+        if not ADMIN_TELEGRAM_ID:
+            return
+        channel_label = {"whatsapp": "WhatsApp", "telegram": "Telegram"}.get(
+            str(channel or "").lower(), str(channel or "unknown")
+        )
+        alert = (
+            "⚠️ Paystack fee drift\n"
+            f"Channel: {tg_escape(channel_label)}\n"
+            f"Method: {tg_escape('Instant transfer' if flow == 'transfer' else 'Card')}\n"
+            f"Order id: {tg_escape(str(order_id))}\n"
+            f"Our computed fee: ₦{Decimal(computed_kobo) / 100:,.2f}\n"
+            f"Paystack actual fee: ₦{Decimal(actual_kobo) / 100:,.2f}\n"
+            "Paystack fee differs from the configured rate. Check the Paystack pricing "
+            "constants in the shared charge helper."
+        )
+        await bot.send_message(int(ADMIN_TELEGRAM_ID), alert)
+    except Exception:
+        logger.exception("Paystack fee drift check failed order_id=%s", order_id)
+
+
 async def confirm_paystack_payment(reference: str, source: str, webhook_data: dict | None = None):
     """Idempotently release a verified Paystack order to the kitchen.
 
@@ -737,6 +823,14 @@ async def confirm_paystack_payment(reference: str, source: str, webhook_data: di
             difference = abs(expected - received)
             direction = "UNDERPAID" if received < expected else "OVERPAID"
             rail = "Instant transfer" if payment.get("channel") == "transfer" else "Card"
+            added_fee = _paystack_added_fee_note(data, received_kobo, payment.get("channel") or "card")
+            if added_fee:
+                logger.error(
+                    "Paystack added fee above requested amount order_id=%s reference=%s channel=%s "
+                    "requested_kobo=%s paid_kobo=%s extra_kobo=%s",
+                    order_id, reference, payment.get("channel") or "card",
+                    added_fee["requested_kobo"], received_kobo, added_fee["extra_kobo"],
+                )
             items = ", ".join(f"{item.get('quantity') or 0} x {(item.get('menu_items') or {}).get('name', 'Item')}" for item in order_data.get("order_items") or []) or "No item details"
             if order_data.get("order_channel") == "whatsapp":
                 customer = tg_escape(" / ".join(filter(None, [order_data.get("customer_name"), order_data.get("customer_contact")])) or "unknown")
@@ -753,6 +847,8 @@ async def confirm_paystack_payment(reference: str, source: str, webhook_data: di
                     f"Items: {tg_escape(items)}\nTotal: ₦{Decimal(str(order_data.get('total_amount') or 0)):,.2f}\n"
                     f"Customer: {customer}"
                 )
+                if added_fee:
+                    alert += "\n" + added_fee["note"]
                 keyboard = InlineKeyboardMarkup(inline_keyboard=[[
                     InlineKeyboardButton(text="Accept & prepare", callback_data=f"psaccept_{reference}"),
                     InlineKeyboardButton(text="Refund received amount", callback_data=f"psmrefund_{reference}_{int(received_kobo or 0)}"),
@@ -815,6 +911,11 @@ async def confirm_paystack_payment(reference: str, source: str, webhook_data: di
     except Exception as e:
         logger.error(f"Failed to notify/send receipt for Paystack order {order_id}: {e}", exc_info=True)
 
+    # The owner-only rate check runs outside the customer's confirmation path.
+    asyncio.create_task(_check_paystack_fee_drift(
+        data, payment, order_id, order_data.get("order_channel") or "unknown",
+        payment.get("channel") or "card",
+    ))
     return {"status": "ok"}
 
 

@@ -29,7 +29,9 @@ from aiogram.types import FSInputFile
 import pytz
 from datetime import datetime, timedelta
 from paystack_transfer import (
+    PaystackAmountMismatch,
     PaystackCharge,
+    assert_paystack_amount,
     build_order_status_text,
     build_payment_breakdown_text,
     compute_paystack_charge,
@@ -1191,7 +1193,10 @@ async def create_paystack_subaccount(restaurant_id: str) -> dict:
     return subaccount
 
 
-async def create_paystack_payment_link(order_id: str, charge: PaystackCharge, email: str, subaccount_code: str) -> str:
+async def create_paystack_payment_link(order_id: str, charge: PaystackCharge, email: str,
+                                       subaccount_code: str, *, db=None,
+                                       restaurant_id: str | None = None,
+                                       channel: str = "telegram") -> str:
     if not PAYSTACK_SECRET_KEY:
         raise ValueError("Paystack is not configured")
     if not subaccount_code:
@@ -1211,6 +1216,11 @@ async def create_paystack_payment_link(order_id: str, charge: PaystackCharge, em
         "bearer": "account",
     }
 
+    # The stored payment row is the only authority for the amount we send.
+    assert_paystack_amount(
+        db if db is not None else supabase, order_id, charge,
+        restaurant_id=restaurant_id, customer_channel=channel, flow="card",
+    )
     client = http_clients.get_paystack_client()
     response = await client.post(
         f"{PAYSTACK_API_BASE}/transaction/initialize",
@@ -3077,13 +3087,7 @@ async def payment_paystack(callback_query: types.CallbackQuery, state: FSMContex
 
         email = await get_paystack_email_for_user(callback_query.from_user.id)
         charge = compute_paystack_charge(total_price, "card", restaurant_data.get("commission_percentage"))
-        payment_url = await create_paystack_payment_link(
-            order_id,
-            charge,
-            email,
-            restaurant_data["paystack_subaccount_code"]
-        )
-
+        # Persist first: the amount sent to Paystack is asserted against this row.
         supabase.table("payments").insert({
             "order_id": order_id,
             "restaurant_id": restaurant_id,
@@ -3095,6 +3099,15 @@ async def payment_paystack(callback_query: types.CallbackQuery, state: FSMContex
             "paystack_subaccount_code": restaurant_data["paystack_subaccount_code"],
             "channel": "card",
         }).execute()
+        payment_url = await create_paystack_payment_link(
+            order_id,
+            charge,
+            email,
+            restaurant_data["paystack_subaccount_code"],
+            db=supabase,
+            restaurant_id=restaurant_id,
+            channel="telegram",
+        )
 
         await callback_query.message.answer(
             f"✅ Your order has been created and is pending payment.\n"
@@ -3106,6 +3119,12 @@ async def payment_paystack(callback_query: types.CallbackQuery, state: FSMContex
         )
 
         await state.update_data(cart={})
+    except PaystackAmountMismatch:
+        # Already logged by the assertion. No request reached Paystack.
+        await cancel_pending_order(bot, order_id, telegram_user_id=callback_query.from_user.id, allow_unconfirmed_online=True)
+        await callback_query.message.answer(
+            "We could not start this payment. Please try another payment method."
+        )
     except Exception as e:
         print(f"Paystack order error: {e}")
         await callback_query.message.answer(
@@ -3122,7 +3141,7 @@ async def payment_instant_transfer(callback_query: types.CallbackQuery, state: F
     data = await state.get_data()
     restaurant_id = data.get("restaurant_id")
     result = supabase.table("restaurants").select(
-        "id, paystack_enabled, paystack_subaccount_code"
+        "id, paystack_enabled, paystack_subaccount_code, commission_percentage"
     ).eq("id", restaurant_id).execute()
     restaurant = result.data[0] if result.data else None
     if not restaurant or not restaurant.get("paystack_enabled") or not restaurant.get("paystack_subaccount_code"):
@@ -3142,9 +3161,37 @@ async def payment_instant_transfer(callback_query: types.CallbackQuery, state: F
         await callback_query.message.answer("Please check your cart and try again.")
         await callback_query.answer()
         return
+    amount = Decimal(str(order.get("total_amount") or data.get("total_price") or 0))
+    charge = compute_paystack_charge(amount, "transfer", restaurant.get("commission_percentage"))
+    reference = order_id
     try:
-        details = await create_transfer_charge(order, restaurant, await get_paystack_email_for_user(callback_query.from_user.id))
-        reference = (details or {}).get("reference")
+        # Persist the amount before the Charge call so the assertion can compare.
+        supabase.table("payments").insert({
+            "order_id": order_id, "restaurant_id": restaurant_id, **payment_amount_fields(charge),
+            "provider": "Paystack", "status": "pending", "provider_reference": order_id,
+            "paystack_reference": order_id, "paystack_subaccount_code": restaurant["paystack_subaccount_code"],
+            "channel": "transfer",
+        }).execute()
+    except Exception:
+        logging.exception("Instant transfer setup failed stage=persist_payment_failed channel=telegram restaurant_id=%s order_id=%s paystack_reference=%s", restaurant_id, order_id, reference)
+        await cancel_pending_order(bot, order_id, telegram_user_id=callback_query.from_user.id, allow_unconfirmed_online=True)
+        await callback_query.message.answer("Something went wrong while setting up your transfer. Please try again or choose another payment method.")
+        await callback_query.answer()
+        return
+    try:
+        details = await create_transfer_charge(
+            order, restaurant, await get_paystack_email_for_user(callback_query.from_user.id),
+            supabase, charge=charge,
+        )
+        reference = (details or {}).get("reference") or reference
+    except PaystackAmountMismatch:
+        # Assertion logged the ERROR; no Charge request was made.
+        await cancel_pending_order(bot, order_id, telegram_user_id=callback_query.from_user.id, allow_unconfirmed_online=True)
+        await callback_query.message.answer(
+            "We could not start this payment. Please try another payment method."
+        )
+        await callback_query.answer()
+        return
     except Exception:
         logging.exception("Instant transfer setup failed stage=charge_creation_failed channel=telegram restaurant_id=%s order_id=%s paystack_reference=%s", restaurant_id, order_id, reference)
         details = None
@@ -3154,18 +3201,12 @@ async def payment_instant_transfer(callback_query: types.CallbackQuery, state: F
         await callback_query.message.answer("Instant transfer isn't available right now, please choose another payment method")
         await callback_query.answer()
         return
-    amount = Decimal(str(order.get("total_amount") or data.get("total_price") or 0))
-    charge = details.get("charge") if isinstance(details, dict) else None
-    if not isinstance(charge, PaystackCharge):
-        charge = compute_paystack_charge(amount, "transfer", restaurant.get("commission_percentage"))
     try:
-        supabase.table("payments").insert({
-            "order_id": order_id, "restaurant_id": restaurant_id, **payment_amount_fields(charge),
-            "provider": "Paystack", "status": "pending", "provider_reference": details["reference"],
-            "paystack_reference": details["reference"], "paystack_subaccount_code": restaurant["paystack_subaccount_code"],
+        supabase.table("payments").update({
+            "provider_reference": details["reference"], "paystack_reference": details["reference"],
             "account_number": details["account_number"], "account_name": details["account_name"],
-            "bank_name": details["bank_name"], "expires_at": details["expires_at"], "channel": "transfer",
-        }).execute()
+            "bank_name": details["bank_name"], "expires_at": details["expires_at"],
+        }).eq("order_id", order_id).eq("restaurant_id", restaurant_id).eq("channel", "transfer").execute()
     except Exception:
         logging.exception("Instant transfer setup failed stage=persist_payment_failed channel=telegram restaurant_id=%s order_id=%s paystack_reference=%s", restaurant_id, order_id, reference)
         await cancel_pending_order(bot, order_id, telegram_user_id=callback_query.from_user.id, allow_unconfirmed_online=True)
