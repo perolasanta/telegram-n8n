@@ -339,6 +339,27 @@ Runtime environment variables:
 
 The old standalone `boted.py` and helper scripts mention `BOT_TOKEN` and `KITCHEN_CHAT_ID`; they are not part of the current Docker Compose runtime. Do not add them unless deploying those scripts separately.
 
+## CI
+
+`.github/workflows/deploy.yml` contains the `test` and `deploy` jobs in the same file; `deploy` has `needs: test`, so no push deploys unless every test step passes. The `test` job uses Python 3.11 (the Dockerfile version), installs `requirements.txt` plus `pytest` and `pyflakes`, and runs in order, stopping at the first failure: `compileall -q` on the runtime modules and `scripts/`, a pyflakes check that **only** fails on messages containing `undefined name` (unused imports and other style messages are reported but do not block), then `pytest -q tests`. The test job receives only fake `TOKEN`, `SUPABASE_URL`, `SUPABASE_SERVICE_KEY`, `PAYSTACK_SECRET_KEY` and `WHATSAPP_VERIFY_TOKEN` values; it never receives `CHOWLIN_ENV` or any repository secret, and no job uses `set -x` or echoes environment values. Importing `main.py` without a `.env` needs at least `TOKEN`, `SUPABASE_URL` and `SUPABASE_SERVICE_KEY`; the other two fakes keep tests and optional config deterministic.
+
+After the container is up, the `deploy` job also runs `docker compose -p chowlin exec -T chowlin python scripts/check_schema_contract.py` over the existing SSH connection. That step is `continue-on-error`: a mismatch or fetch failure writes a `::warning::` and a clear section in `$GITHUB_STEP_SUMMARY` but does not roll back or fail the deployment. It is the only check that is warning-only.
+
+To run the same blocking checks locally (use the installed runtime dependencies plus `pytest` and `pyflakes`; CI uses 3.11):
+
+```bash
+export TOKEN=123456:TEST_TOKEN SUPABASE_URL=https://example.supabase.co \
+  SUPABASE_SERVICE_KEY=test-service-key PAYSTACK_SECRET_KEY=test-paystack-secret \
+  WHATSAPP_VERIFY_TOKEN=test-verify-token
+python -m compileall -q main.py bot.py reports.py receipt_generator.py whatsapp.py whatsapp_state.py paystack_transfer.py http_clients.py scripts
+output=$(python -m pyflakes main.py bot.py reports.py receipt_generator.py whatsapp.py whatsapp_state.py paystack_transfer.py http_clients.py scripts 2>&1 || true)
+printf '%s\n' "$output"
+printf '%s\n' "$output" | grep -q 'undefined name' && exit 1
+python -m pytest -q tests
+```
+
+Run the live schema contract check on the VPS with `cd /opt/chowlin && python scripts/check_schema_contract.py` (or the `docker compose exec` form above); it needs the real `SUPABASE_URL` and `SUPABASE_SERVICE_KEY` and is not part of the blocking test job.
+
 ## Hardening operations
 
 - `http_clients.py` owns three process-wide `httpx.AsyncClient` instances: Meta Graph, Paystack, and n8n. They are created in `main.on_startup()` and closed in `main.on_shutdown()`, with connect/read/write/pool timeouts of 5/15/10/5 seconds and bounded connection pools. Meta media downloads and PDF uploads use a longer per-request timeout. Tests can inject fakes with `set_meta_client()`, `set_paystack_client()` and `set_n8n_client()`; the n8n heartbeat uses a 5-second total timeout and is best-effort. `call_with_retry_after()` in `bot.py` is the shared Telegram flood-control helper for kitchen tickets, the kitchen board send/edit, and rush alerts: it waits the requested `retry_after` (capped at 10 seconds), retries once, then logs and continues without changing board behaviour otherwise.
@@ -347,7 +368,7 @@ The old standalone `boted.py` and helper scripts mention `BOT_TOKEN` and `KITCHE
 - `prune_whatsapp_processed_messages()` runs daily at 03:30 WAT. It selects 1,000 rows at a time where `processed_at` (the timestamp column from migration 011) is older than 30 days, deletes them in chunks of 100 to stay within PostgREST URL limits, caps a run at 20,000 rows, and logs the number removed.
 - Migration 018 (`018_Add_Performance_Indexes.sql`) is additive and idempotent: only non-unique `CREATE INDEX IF NOT EXISTS` statements for the hot lookup predicates in the audit. It adds no data changes and does not use `CONCURRENTLY`.
 - Migration 019 (`019_Add_Paystack_Charge_Split.sql`) is additive and idempotent: adds `charged_amount`, `order_total`, `fee` and `commission` to `payments`, and `commission_percentage numeric DEFAULT 0` to `restaurants`, with `ADD COLUMN IF NOT EXISTS` and no data changes. It is required for full fee/commission reporting, but checkout no longer puts `commission_percentage` in any hot multi-column select; see Schema tolerance below.
-- `scripts/check_schema_contract.py` is a standalone pre-deploy checker (never imported by the app). On the VPS, source `.env` and run `python scripts/check_schema_contract.py`. It fetches `SUPABASE_URL/rest/v1/` with `apikey`/`Authorization` headers built from `SUPABASE_SERVICE_KEY` (the key is never printed), builds a table-to-columns map from the OpenAPI `definitions`, then AST-scans `bot.py`, `main.py`, `whatsapp.py`, `whatsapp_state.py`, `paystack_transfer.py` and `reports.py`. It collects string-literal columns from `.select()`, filter methods (`.eq/.neq/.in_/.gt/.gte/.lt/.lte/.is_/.like/.order`) and `.insert()/.update()/.upsert()` dict keys, checks top-level select columns and columns of known embeds, skips unresolvable syntax, prints `file:line table=.. column=..` for each mismatch and exits 1 (or prints `OK` and exits 0). It caught the `order_items.restaurant_id` bug; `tests/test_schema_contract.py` unit-tests the parser with fixture schemas only and never calls the live endpoint.
+- `scripts/check_schema_contract.py` is a standalone checker (never imported by the app). Run it manually on the VPS with the real `.env`, or automatically as the warning-only post-deploy step in CI (see CI above). It fetches `SUPABASE_URL/rest/v1/` with `apikey`/`Authorization` headers built from `SUPABASE_SERVICE_KEY` (the key is never printed), builds a table-to-columns map from the OpenAPI `definitions`, then AST-scans `bot.py`, `main.py`, `whatsapp.py`, `whatsapp_state.py`, `paystack_transfer.py` and `reports.py`. It collects string-literal columns from `.select()`, filter methods (`.eq/.neq/.in_/.gt/.gte/.lt/.lte/.is_/.like/.order`) and `.insert()/.update()/.upsert()` dict keys, checks top-level select columns and columns of known embeds, skips unresolvable syntax, prints `file:line table=.. column=..` for each mismatch and exits 1 (or prints `OK` and exits 0). It caught the `order_items.restaurant_id` bug; `tests/test_schema_contract.py` unit-tests the parser with fixture schemas only and never calls the live endpoint.
 
 ## Schema tolerance (a deploy may precede its migration)
 

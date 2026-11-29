@@ -17,9 +17,53 @@ env:
   ENV_FILE: chowlin.env
 
 jobs:
+  test:
+    name: Test (blocks deploy)
+    runs-on: ubuntu-latest
+
+    # Fake values only. No repository secret or CHOWLIN_ENV is passed to this job.
+    env:
+      TOKEN: "123456:TEST_TOKEN"
+      SUPABASE_URL: "https://example.supabase.co"
+      SUPABASE_SERVICE_KEY: "test-service-key"
+      PAYSTACK_SECRET_KEY: "test-paystack-secret"
+      WHATSAPP_VERIFY_TOKEN: "test-verify-token"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11 (same as the Dockerfile)
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install -r requirements.txt pytest pyflakes
+
+      - name: Compile runtime modules
+        run: |
+          python -m compileall -q main.py bot.py reports.py receipt_generator.py whatsapp.py whatsapp_state.py paystack_transfer.py http_clients.py scripts
+
+      - name: Check undefined names only
+        run: |
+          output=$(python -m pyflakes main.py bot.py reports.py receipt_generator.py whatsapp.py whatsapp_state.py paystack_transfer.py http_clients.py scripts 2>&1 || true)
+          printf '%s\n' "$output"
+          if printf '%s\n' "$output" | grep -q 'undefined name'; then
+            echo "::error::pyflakes reported undefined names"
+            exit 1
+          fi
+          echo "No undefined names reported by pyflakes"
+
+      - name: Run tests
+        run: |
+          python -m pytest -q tests
+
   deploy:
     name: Deploy Chowlin
     runs-on: ubuntu-latest
+    needs: test
 
     steps:
       - name: Checkout repository
@@ -78,3 +122,35 @@ jobs:
           docker compose -p chowlin up -d --build --remove-orphans
           docker compose -p chowlin ps
           EOF
+
+      - name: Schema contract check (post-deploy, warning only)
+        continue-on-error: true
+        run: |
+          set +e
+          contract_output=$(ssh -p "${{ secrets.VPS_PORT || '22' }}" \
+            -i ~/.ssh/chowlin_deploy_key \
+            "${{ secrets.VPS_USER }}@${{ secrets.VPS_HOST }}" \
+            "APP_DIR='$APP_DIR' bash -s" <<EOF
+          cd "\$APP_DIR"
+          docker compose -p chowlin exec -T chowlin python scripts/check_schema_contract.py 2>&1
+          EOF
+          )
+          contract_status=$?
+          set -e
+
+          printf '%s\n' "$contract_output"
+          if [ "$contract_status" -ne 0 ]; then
+            echo "::warning::Schema contract check failed; deployment was not rolled back. See job summary."
+            {
+              echo "### Schema contract check"
+              echo "Warning: non-blocking check exited with status $contract_status. Deployment was not rolled back."
+              echo '```'
+              printf '%s\n' "$contract_output"
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          else
+            {
+              echo "### Schema contract check"
+              echo "OK: all statically checked Supabase columns exist."
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
