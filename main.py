@@ -698,15 +698,20 @@ async def confirm_paystack_payment(reference: str, source: str, webhook_data: di
         return {"status": "pending"}
 
     order_id = reference
-    # Persisted payment amount is authoritative; legacy rows fall back to order total.
-    payment_row = supabase.table("payments").select("amount, restaurant_id, status, channel").eq("paystack_reference", reference).execute()
+    # The stored charged amount is authoritative (it includes the Paystack fee).
+    # Legacy rows without it fall back to the old order-total behaviour.
+    payment_row = supabase.table("payments").select(
+        "charged_amount, amount, restaurant_id, status, channel, order_total, fee, commission"
+    ).eq("paystack_reference", reference).execute()
     payment = payment_row.data[0] if payment_row.data else {}
     expected_kobo = None
-    try:
-        if payment.get("amount") is not None:
-            expected_kobo = int((Decimal(str(payment["amount"])) * 100).to_integral_value())
-    except Exception:
-        expected_kobo = None
+    for candidate in (payment.get("charged_amount"), payment.get("amount")):
+        try:
+            if candidate is not None:
+                expected_kobo = int((Decimal(str(candidate)) * 100).to_integral_value())
+                break
+        except Exception:
+            expected_kobo = None
     if expected_kobo is None:
         legacy = supabase.table("orders").select("total_amount").eq("id", order_id).execute()
         try:
@@ -717,7 +722,10 @@ async def confirm_paystack_payment(reference: str, source: str, webhook_data: di
     currency = data.get("currency")
     if expected_kobo is not None and (currency != "NGN" or not isinstance(received_kobo, int) or received_kobo != expected_kobo):
         # Claim review once: repeated webhooks must not repeat staff alerts.
-        claimed = supabase.table("payments").update({"status": "needs_review"}).eq("paystack_reference", reference).eq("status", "pending").select("order_id").execute()
+        claim = supabase.table("payments").update({"status": "needs_review"}).eq("paystack_reference", reference)
+        if payment.get("restaurant_id"):
+            claim = claim.eq("restaurant_id", payment["restaurant_id"])
+        claimed = claim.eq("status", "pending").select("order_id").execute()
         if claimed.data:
             order_result = supabase.table("orders").select("telegram_user_id, customer_name, customer_contact, order_channel, restaurant_id, total_amount, payment_method, order_items(quantity, menu_items(name)), restaurants(kitchen_chat_id, manager_telegram_id, whatsapp_phone_number_id, whatsapp_access_token)").eq("id", order_id).execute()
             order_data = order_result.data[0] if order_result.data else {}
@@ -759,10 +767,13 @@ async def confirm_paystack_payment(reference: str, source: str, webhook_data: di
 
     # Mark payment as confirmed in DB
     supabase.table("orders").update({"payment_status": "confirmed"}).eq("id", order_id).execute()
-    supabase.table("payments").update({
+    payment_update = supabase.table("payments").update({
         "status": "confirmed",
         "paystack_reference": data.get("reference") or reference
-    }).eq("order_id", order_id).eq("provider", "Paystack").execute()
+    }).eq("order_id", order_id).eq("provider", "Paystack")
+    if payment.get("restaurant_id"):
+        payment_update = payment_update.eq("restaurant_id", payment["restaurant_id"])
+    payment_update.execute()
 
     # Load channel and restaurant details for kitchen work and customer notification.
     order_result = supabase.table("orders")\
@@ -840,7 +851,7 @@ async def accept_paystack_mismatch(reference: str) -> dict:
 async def refund_paystack_payment(reference: str, amount=None):
     """Atomically claim and submit a Paystack refund; safe against double taps."""
     payment_result = supabase.table("payments").select(
-        "order_id, restaurant_id, amount, status, paystack_reference, orders(telegram_user_id, customer_contact, order_channel, restaurants(whatsapp_phone_number_id, whatsapp_access_token))"
+        "order_id, restaurant_id, amount, charged_amount, status, paystack_reference, orders(telegram_user_id, customer_contact, order_channel, restaurants(whatsapp_phone_number_id, whatsapp_access_token))"
     ).eq("paystack_reference", reference).execute()
     payment = payment_result.data[0] if payment_result.data else None
     if not payment or payment.get("status") in {"refund_pending", "refunded"}:
@@ -854,7 +865,10 @@ async def refund_paystack_payment(reference: str, amount=None):
             reference, None, None, None,
         )
         return {"status": "already_handled"}
-    refund_amount = Decimal(str(amount if amount is not None else payment.get("amount") or 0))
+    # Refund what the customer actually paid. Paystack does not return its
+    # processing fee, so the fee portion cannot be recovered on a refund.
+    default_refund = payment.get("charged_amount") if payment.get("charged_amount") is not None else payment.get("amount")
+    refund_amount = Decimal(str(amount if amount is not None else default_refund or 0))
     failure_stage = "network_error"
     http_status = None
     provider_message = None

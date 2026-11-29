@@ -5,8 +5,9 @@ and cancellation while both channels share the money, split and HTTP behaviour.
 """
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from decimal import Decimal, ROUND_HALF_UP
+from decimal import Decimal, ROUND_CEILING, ROUND_HALF_UP
 import logging
 import os
 from typing import Any
@@ -17,6 +18,155 @@ import http_clients
 
 
 PAYSTACK_API_BASE = "https://api.paystack.co"
+
+# Paystack pricing for Nigeria, local cards and Pay with Transfer, exclusive of
+# VAT. Source: https://paystack.com/pricing (verified 2026-11-29). Kept per
+# channel so the two rails can diverge later without changing call sites.
+FEE_CONFIG: dict[str, dict[str, Decimal]] = {
+    "card": {
+        "rate": Decimal("0.015"),
+        "flat": Decimal("100"),
+        "waiver_below": Decimal("2500"),
+        "cap": Decimal("2000"),
+    },
+    "transfer": {
+        "rate": Decimal("0.015"),
+        "flat": Decimal("100"),
+        "waiver_below": Decimal("2500"),
+        "cap": Decimal("2000"),
+    },
+}
+
+KOBO = Decimal("0.01")
+
+
+@dataclass(frozen=True)
+class PaystackCharge:
+    """Money for one Paystack charge: Decimal naira plus the kobo sent to Paystack."""
+    channel: str
+    order_total: Decimal
+    commission: Decimal
+    paystack_fee: Decimal
+    charged_amount: Decimal
+    transaction_charge: Decimal
+    subaccount_share: Decimal
+    order_total_kobo: int
+    commission_kobo: int
+    paystack_fee_kobo: int
+    charged_amount_kobo: int
+    transaction_charge_kobo: int
+    subaccount_share_kobo: int
+
+
+def _channel_key(channel: Any) -> str:
+    value = str(channel or "").strip().lower()
+    if value in {"transfer", "bank_transfer", "bank transfer", "instant_transfer", "instant-transfer", "bank"}:
+        return "transfer"
+    return "card"
+
+
+def _ceil_kobo(value: Decimal) -> Decimal:
+    return value.quantize(KOBO, rounding=ROUND_CEILING)
+
+
+def _round_kobo(value: Decimal) -> Decimal:
+    return value.quantize(KOBO, rounding=ROUND_HALF_UP)
+
+
+def _as_decimal(value: Any) -> Decimal:
+    try:
+        return Decimal(str(value if value is not None else 0))
+    except (ArithmeticError, TypeError, ValueError):
+        return Decimal("0")
+
+
+def paystack_fee(amount: Any, channel: str = "card") -> Decimal:
+    """Fee Paystack takes on a charged amount, rounded up to the next kobo."""
+    cfg = FEE_CONFIG[_channel_key(channel)]
+    value = _as_decimal(amount)
+    if value < cfg["waiver_below"]:
+        fee = value * cfg["rate"]
+    else:
+        fee = min(value * cfg["rate"] + cfg["flat"], cfg["cap"])
+    return _ceil_kobo(fee)
+
+
+def _gross_up(order_total: Decimal, channel: str) -> Decimal:
+    """Charge A so that A - fee(A) lands on the order total (within one kobo)."""
+    cfg = FEE_CONFIG[_channel_key(channel)]
+    denominator = Decimal("1") - cfg["rate"]
+    a1 = _ceil_kobo(order_total / denominator)
+    if a1 < cfg["waiver_below"]:
+        charged = a1
+    else:
+        charged = None
+    if charged is None:
+        # Rounding A1 up can cross the flat-fee threshold; use the flat-fee
+        # formula for the final amount in that case.
+        a2 = _ceil_kobo((order_total + cfg["flat"]) / denominator)
+        charged = a2 if paystack_fee(a2, channel) < cfg["cap"] else _ceil_kobo(order_total + cfg["cap"])
+    # A1/A2 are estimates; verify with the real (ceiled, capped) fee function
+    # and move in kobo steps until the customer's net settles on the total.
+    for _ in range(20000):
+        net = charged - paystack_fee(charged, channel)
+        if order_total <= net <= order_total + KOBO:
+            return charged
+        charged += KOBO if net < order_total else -KOBO
+    raise ArithmeticError("Could not gross up Paystack charge to the order total")
+
+
+def compute_paystack_charge(order_total_decimal: Any, channel: str,
+                            commission_percentage: Any = None) -> PaystackCharge:
+    """One shared money calculation for card and instant-transfer checkouts."""
+    key = _channel_key(channel)
+    total = _round_kobo(_as_decimal(order_total_decimal))
+    percentage = _as_decimal(commission_percentage)
+    commission = _round_kobo(total * percentage / Decimal("100"))
+    charged_amount = _gross_up(total, key)
+    fee = paystack_fee(charged_amount, key)
+    fee_kobo = int((fee * 100).to_integral_value())
+    commission_kobo = int((commission * 100).to_integral_value())
+    transaction_charge_kobo = fee_kobo + commission_kobo
+    subaccount_share_kobo = int((charged_amount * 100).to_integral_value()) - transaction_charge_kobo
+    if subaccount_share_kobo != int((total * 100).to_integral_value()) - commission_kobo:
+        raise ArithmeticError("Paystack split does not leave the order total for the subaccount")
+    return PaystackCharge(
+        channel=key,
+        order_total=total,
+        commission=commission,
+        paystack_fee=fee,
+        charged_amount=charged_amount,
+        transaction_charge=Decimal(transaction_charge_kobo) / 100,
+        subaccount_share=Decimal(subaccount_share_kobo) / 100,
+        order_total_kobo=int((total * 100).to_integral_value()),
+        commission_kobo=commission_kobo,
+        paystack_fee_kobo=fee_kobo,
+        charged_amount_kobo=int((charged_amount * 100).to_integral_value()),
+        transaction_charge_kobo=transaction_charge_kobo,
+        subaccount_share_kobo=subaccount_share_kobo,
+    )
+
+
+def payment_amount_fields(charge: PaystackCharge) -> dict[str, str]:
+    """The money columns written with every new Paystack payment row."""
+    return {
+        "amount": str(charge.charged_amount),
+        "charged_amount": str(charge.charged_amount),
+        "order_total": str(charge.order_total),
+        "fee": str(charge.paystack_fee),
+        "commission": str(charge.commission),
+    }
+
+
+def build_payment_breakdown_text(charge: PaystackCharge, channel: str = "telegram") -> str:
+    """Customer-visible breakdown; figures always come from the shared charge."""
+    heading = "<b>Payment breakdown</b>" if channel == "telegram" else "Payment breakdown"
+    return (
+        f"{heading}\n"
+        f"Order total: ₦{charge.order_total:,.2f}\n"
+        f"Payment processing fee (Paystack): ₦{charge.paystack_fee:,.2f}\n"
+        f"Total to pay: ₦{charge.charged_amount:,.2f}"
+    )
 
 
 def transfer_customer_wording(channel: str, purpose: str = "check") -> str:
@@ -53,13 +203,13 @@ def build_order_status_text(order: dict, payment: dict | None, channel: str) -> 
                         f"Payment is still pending. Bank: {payment.get('bank_name') or ''}\n"
                         f"Account name: {payment.get('account_name') or ''}\n"
                         f"Account number: {payment.get('account_number') or ''}\n"
-                        f"Amount: ₦{Decimal(str(payment.get('amount') or 0)):,.2f}.{remaining} "
+                        f"Amount: ₦{Decimal(str(payment.get('charged_amount') or payment.get('amount') or 0)):,.2f}.{remaining} "
                         f"{transfer_customer_wording(channel)}"
                     )
                 return (
                     f"Payment is still pending. Bank: {payment.get('bank_name') or 'your transfer bank'}; "
                     f"account: {payment.get('account_name') or ''} {payment.get('account_number') or ''}; "
-                    f"amount ₦{Decimal(str(payment.get('amount') or 0)):,.2f}.{remaining} "
+                    f"amount ₦{Decimal(str(payment.get('charged_amount') or payment.get('amount') or 0)):,.2f}.{remaining} "
                     f"{transfer_customer_wording(channel)}"
                 )
             return "Your payment is still pending."
@@ -110,30 +260,28 @@ def transfer_expiry(expiry_minutes: int = 30, now: datetime | None = None) -> st
     return (now.astimezone(timezone.utc) + timedelta(minutes=expiry_minutes)).isoformat().replace("+00:00", "Z")
 
 
-def split_fields(amount: Any) -> dict[str, Any]:
-    """The one source of truth for the hosted and Charge API split settings."""
-    percentage = Decimal(os.getenv("PAYSTACK_COMMISSION_PERCENTAGE", "5"))
-    charge = (Decimal(str(amount)) * percentage / Decimal("100")).quantize(
-        Decimal("0.01"), rounding=ROUND_HALF_UP
-    )
-    return {"transaction_charge": amount_to_kobo(charge), "bearer": "subaccount"}
-
-
 def build_transfer_charge_payload(order: dict, restaurant: dict, customer_email: str,
-                                  expiry_minutes: int = 30) -> dict[str, Any]:
+                                  expiry_minutes: int = 30,
+                                  charge: PaystackCharge | None = None) -> dict[str, Any]:
     order_id = str(order.get("id") or order.get("order_id") or "")
     if not order_id:
         raise ValueError("Order id is required")
-    amount = order.get("total_amount", order.get("amount"))
     subaccount = restaurant.get("paystack_subaccount_code")
     if not subaccount:
         raise ValueError("Paystack subaccount is not configured")
+    if charge is None:
+        total = order.get("total_amount", order.get("amount"))
+        charge = compute_paystack_charge(total, "transfer", restaurant.get("commission_percentage"))
     payload = {
         "email": customer_email,
-        "amount": amount_to_kobo(amount),
+        "amount": charge.charged_amount_kobo,
         "reference": order_id,
         "currency": "NGN",
         "subaccount": subaccount,
+        # Main account keeps exactly the fee plus commission; the remainder
+        # settles to the restaurant subaccount.
+        "transaction_charge": charge.transaction_charge_kobo,
+        "bearer": "account",
         "bank_transfer": {"account_expires_at": transfer_expiry(expiry_minutes)},
         "metadata": {
             "order_id": order_id,
@@ -141,7 +289,6 @@ def build_transfer_charge_payload(order: dict, restaurant: dict, customer_email:
             "channel": str(order.get("order_channel") or order.get("channel") or ""),
         },
     }
-    payload.update(split_fields(amount))
     return payload
 
 
@@ -166,7 +313,11 @@ async def create_transfer_charge(order: dict, restaurant: dict, customer_email: 
     secret = os.getenv("PAYSTACK_SECRET_KEY")
     channel = str(order.get("order_channel") or order.get("channel") or "unknown")
     try:
-        payload = build_transfer_charge_payload(order, restaurant, customer_email, expiry_minutes)
+        charge = compute_paystack_charge(
+            order.get("total_amount", order.get("amount")), "transfer",
+            restaurant.get("commission_percentage"),
+        )
+        payload = build_transfer_charge_payload(order, restaurant, customer_email, expiry_minutes, charge)
     except (ValueError, ArithmeticError, TypeError) as exc:
         stage = "missing_subaccount" if not restaurant.get("paystack_subaccount_code") else "invalid_amount"
         logging.error("Paystack transfer failed stage=%s channel=%s restaurant_id=%s order_id=%s paystack_reference=%s", stage, channel, restaurant.get("id"), order.get("id"), None)
@@ -187,6 +338,7 @@ async def create_transfer_charge(order: dict, restaurant: dict, customer_email: 
         result = response.json()
         parsed = parse_transfer_response(result)
         if response.status_code < 300 and result.get("status") and parsed:
+            parsed["charge"] = charge
             return parsed
         stage = "paystack_response_missing_account" if response.status_code < 300 else "paystack_http_error"
         logging.error("Paystack transfer failed stage=%s channel=%s restaurant_id=%s order_id=%s paystack_reference=%s http_status=%s paystack_code=%s paystack_message=%s fbtrace=%s", stage, channel, restaurant.get("id"), order.get("id"), reference, response.status_code, result.get("code"), result.get("message"), result.get("fbtrace_id"))
@@ -202,6 +354,7 @@ async def create_transfer_charge(order: dict, restaurant: dict, customer_email: 
             verified = response.json()
             parsed = parse_transfer_response(verified)
             if response.status_code < 300 and parsed:
+                parsed["charge"] = charge
                 return parsed
         except (httpx.HTTPError, TimeoutError):
             pass

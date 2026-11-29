@@ -45,7 +45,13 @@ from bot import (
     validate_cart_inventory,
     HELD_RECEIPT_METHODS,
 )
-from paystack_transfer import build_order_status_text
+from paystack_transfer import (
+    PaystackCharge,
+    build_order_status_text,
+    build_payment_breakdown_text,
+    compute_paystack_charge,
+    payment_amount_fields,
+)
 
 GRAPH_API = "https://graph.facebook.com/v27.0"
 MAX_WHATSAPP_LIST_ROWS = 10
@@ -857,7 +863,7 @@ async def handle_whatsapp_webhook(payload: dict, supabase, bot):
         "id, name, kitchen_chat_id, whatsapp_phone_number_id, whatsapp_access_token, "
         "whatsapp_addon_enabled, whatsapp_addon_expires_at, "
         "pickup_enabled, delivery_fee_type, delivery_fee_flat, paystack_enabled, paystack_subaccount_code, "
-        "pay_on_delivery_enabled, bank_name, account_number, account_name"
+        "commission_percentage, pay_on_delivery_enabled, bank_name, account_number, account_name"
     ).eq("whatsapp_phone_number_id", phone_number_id).execute()
     if not response.data:
         logging.error("No restaurant configured for whatsapp_phone_number_id=%s (message_id=%s)", phone_number_id, message_id)
@@ -2418,9 +2424,10 @@ async def start_paystack_payment(state, restaurant, from_number, customer_name, 
         order_id, _ = await create_order_in_db(None, state, "Paystack", customer_name, "whatsapp", None, from_number)
         # WhatsApp has no verified email field. This documented deterministic placeholder meets Paystack's required email input.
         email = f"{''.join(character for character in from_number if character.isdigit())}@chowlin.ng"
-        payment_url = await create_paystack_payment_link(order_id, float(total), email, restaurant["paystack_subaccount_code"])
-        state.supabase.table("payments").insert({"order_id": order_id, "restaurant_id": restaurant["id"], "amount": str(total), "provider": "Paystack", "status": "pending", "provider_reference": order_id, "paystack_reference": order_id, "paystack_subaccount_code": restaurant["paystack_subaccount_code"]}).execute()
-        await send_text(restaurant["whatsapp_phone_number_id"], restaurant["whatsapp_access_token"], from_number, f"✅ Order #{order_id[:8]} is pending payment.\nTotal: ₦{float(total):,.0f}\n\nComplete payment here:\n{truncate(payment_url, 2500)}\n\nWe'll confirm payment and send your order to the kitchen.\n\nReply MENU for options.")
+        charge = compute_paystack_charge(total, "card", restaurant.get("commission_percentage"))
+        payment_url = await create_paystack_payment_link(order_id, charge, email, restaurant["paystack_subaccount_code"])
+        state.supabase.table("payments").insert({"order_id": order_id, "restaurant_id": restaurant["id"], **payment_amount_fields(charge), "provider": "Paystack", "status": "pending", "provider_reference": order_id, "paystack_reference": order_id, "paystack_subaccount_code": restaurant["paystack_subaccount_code"], "channel": "card"}).execute()
+        await send_text(restaurant["whatsapp_phone_number_id"], restaurant["whatsapp_access_token"], from_number, f"✅ Order #{order_id[:8]} is pending payment.\n{build_payment_breakdown_text(charge, 'whatsapp')}\n\nComplete payment here:\n{truncate(payment_url, 2500)}\n\nWe'll confirm payment and send your order to the kitchen.\n\nReply MENU for options.")
         await clear_keeping_table_binding(state)
     except Exception:
         logging.exception("WhatsApp Paystack setup failed")
@@ -2453,8 +2460,11 @@ async def start_instant_transfer(state, restaurant, from_number, customer_name):
         await send_text(restaurant["whatsapp_phone_number_id"], restaurant["whatsapp_access_token"], from_number, "Instant transfer isn't available right now, please choose another payment method")
         return
     total = money(order.get("total_amount"))
+    charge = details.get("charge") if isinstance(details, dict) else None
+    if not isinstance(charge, PaystackCharge):
+        charge = compute_paystack_charge(total, "transfer", restaurant.get("commission_percentage"))
     try:
-        state.supabase.table("payments").insert({"order_id": order_id, "restaurant_id": rid, "amount": str(total), "provider": "Paystack", "status": "pending", "provider_reference": details["reference"], "paystack_reference": details["reference"], "paystack_subaccount_code": restaurant["paystack_subaccount_code"], "account_number": details["account_number"], "account_name": details["account_name"], "bank_name": details["bank_name"], "expires_at": details["expires_at"], "channel": "transfer"}).execute()
+        state.supabase.table("payments").insert({"order_id": order_id, "restaurant_id": rid, **payment_amount_fields(charge), "provider": "Paystack", "status": "pending", "provider_reference": details["reference"], "paystack_reference": details["reference"], "paystack_subaccount_code": restaurant["paystack_subaccount_code"], "account_number": details["account_number"], "account_name": details["account_name"], "bank_name": details["bank_name"], "expires_at": details["expires_at"], "channel": "transfer"}).execute()
     except Exception:
         logging.exception("Instant transfer setup failed stage=persist_payment_failed channel=%s restaurant_id=%s order_id=%s paystack_reference=%s", channel, rid, order_id, details.get("reference"))
         await cancel_pending_order(shared_bot, order_id, customer_contact=from_number, restaurant_id=rid, allow_unconfirmed_online=True)
@@ -2464,7 +2474,7 @@ async def start_instant_transfer(state, restaurant, from_number, customer_name):
     await state.set_state("awaiting_transfer")
     await state.update_data(active_transfer_order_id=order_id)
     try:
-        await send_text(restaurant["whatsapp_phone_number_id"], restaurant["whatsapp_access_token"], from_number, f"Bank: {details['bank_name']}\nAccount name: {details['account_name']}\nAccount number:\n{details['account_number']}\nAmount: ₦{total:,.0f}\nExpires: {expires} WAT\n\nTransfer the exact amount. Your order is confirmed automatically once payment arrives. {transfer_customer_wording('whatsapp')}")
+        await send_text(restaurant["whatsapp_phone_number_id"], restaurant["whatsapp_access_token"], from_number, f"Bank: {details['bank_name']}\nAccount name: {details['account_name']}\nAccount number:\n{details['account_number']}\n{build_payment_breakdown_text(charge, 'whatsapp')}\nExpires: {expires} WAT\n\nTransfer the exact total shown above. Your order is confirmed automatically once payment arrives. {transfer_customer_wording('whatsapp')}")
     except Exception:
         logging.exception("Instant transfer setup failed stage=send_details_failed channel=%s restaurant_id=%s order_id=%s paystack_reference=%s", channel, rid, order_id, details.get("reference"))
 

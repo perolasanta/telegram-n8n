@@ -18,7 +18,8 @@ import main
 
 WHATSAPP_PAYSTACK_SUCCESS = {
     "event": "charge.success",
-    "data": {"reference": "1f2d3c4b-0000-4000-8000-000000000001", "amount": 100000, "currency": "NGN"},
+    # 1000 naira order total, grossed up by the shared fee calculation.
+    "data": {"reference": "1f2d3c4b-0000-4000-8000-000000000001", "amount": 101523, "currency": "NGN"},
 }
 
 
@@ -58,8 +59,12 @@ class Query:
     def execute(self):
         if self.operation == "update":
             return Result()
-        if self.table_name == "payments" and self.select_fields.startswith("amount, restaurant_id, status"):
-            return Result([{"amount": "1000.00", "restaurant_id": "restaurant-1", "status": "pending"}])
+        if self.table_name == "payments" and "charged_amount" in self.select_fields:
+            return Result([{
+                "charged_amount": "1015.23", "amount": "1015.23", "order_total": "1000.00",
+                "fee": "15.23", "commission": "0.00", "restaurant_id": "restaurant-1",
+                "status": "pending", "channel": "card",
+            }])
         if self.table_name == "orders" and self.select_fields == "payment_status":
             return Result([{"payment_status": "pending"}])
         if self.table_name == "orders":

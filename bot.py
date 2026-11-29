@@ -28,7 +28,15 @@ from receipt_generator import generate_receipt_pdf
 from aiogram.types import FSInputFile
 import pytz
 from datetime import datetime, timedelta
-from paystack_transfer import build_order_status_text, create_transfer_charge, split_fields, transfer_customer_wording
+from paystack_transfer import (
+    PaystackCharge,
+    build_order_status_text,
+    build_payment_breakdown_text,
+    compute_paystack_charge,
+    create_transfer_charge,
+    payment_amount_fields,
+    transfer_customer_wording,
+)
 
 router = Router()
 load_dotenv()
@@ -51,7 +59,6 @@ def receipt_is_held(payment_method, release):
     return payment_method in HELD_RECEIPT_METHODS and not release
 
 PAYSTACK_SECRET_KEY = os.getenv("PAYSTACK_SECRET_KEY")
-PAYSTACK_COMMISSION_PERCENTAGE = float(os.getenv("PAYSTACK_COMMISSION_PERCENTAGE", "5"))
 PAYSTACK_API_BASE = "https://api.paystack.co"
 
 bot = Bot(token=TOKEN, default=DefaultBotProperties(parse_mode="HTML"))
@@ -1142,7 +1149,7 @@ async def create_paystack_subaccount(restaurant_id: str) -> dict:
         raise ValueError("Paystack is not configured")
 
     restaurant = supabase.table("restaurants")\
-        .select("name, bank_name, account_number, account_name")\
+        .select("name, bank_name, account_number, account_name, commission_percentage")\
         .eq("id", restaurant_id).execute()
 
     if not restaurant.data:
@@ -1157,7 +1164,8 @@ async def create_paystack_subaccount(restaurant_id: str) -> dict:
         "business_name": restaurant_data["name"],
         "settlement_bank": bank_code,
         "account_number": restaurant_data["account_number"],
-        "percentage_charge": PAYSTACK_COMMISSION_PERCENTAGE
+        # Commission is a per-restaurant, optional setting (default 0).
+        "percentage_charge": float(Decimal(str(restaurant_data.get("commission_percentage") or 0)))
     }
 
     client = http_clients.get_paystack_client()
@@ -1183,7 +1191,7 @@ async def create_paystack_subaccount(restaurant_id: str) -> dict:
     return subaccount
 
 
-async def create_paystack_payment_link(order_id: str, amount: float, email: str, subaccount_code: str) -> str:
+async def create_paystack_payment_link(order_id: str, charge: PaystackCharge, email: str, subaccount_code: str) -> str:
     if not PAYSTACK_SECRET_KEY:
         raise ValueError("Paystack is not configured")
     if not subaccount_code:
@@ -1192,12 +1200,15 @@ async def create_paystack_payment_link(order_id: str, amount: float, email: str,
     callback_url = f"{os.getenv('FASTAPI_WEBHOOK_URL','https://api.petbell.com.ng')}/paystack/callback"
     payload = {
         "email": email,
-        "amount": int(amount * 100),
+        "amount": charge.charged_amount_kobo,
         "reference": order_id,
         "callback_url": callback_url,
         "subaccount": subaccount_code,
         "currency": "NGN",
-        **split_fields(amount),
+        # Flat amount kept by the main account (fee + commission); the rest of
+        # the charged amount goes to the restaurant subaccount.
+        "transaction_charge": charge.transaction_charge_kobo,
+        "bearer": "account",
     }
 
     client = http_clients.get_paystack_client()
@@ -3039,7 +3050,7 @@ async def payment_paystack(callback_query: types.CallbackQuery, state: FSMContex
     restaurant_id = data.get("restaurant_id")
     total_price = data.get("total_price", 0)
     restaurant = supabase.table("restaurants")\
-        .select("paystack_enabled, paystack_subaccount_code")\
+        .select("paystack_enabled, paystack_subaccount_code, commission_percentage")\
         .eq("id", restaurant_id)\
         .execute()
 
@@ -3065,9 +3076,10 @@ async def payment_paystack(callback_query: types.CallbackQuery, state: FSMContex
         )
 
         email = await get_paystack_email_for_user(callback_query.from_user.id)
+        charge = compute_paystack_charge(total_price, "card", restaurant_data.get("commission_percentage"))
         payment_url = await create_paystack_payment_link(
             order_id,
-            float(total_price),
+            charge,
             email,
             restaurant_data["paystack_subaccount_code"]
         )
@@ -3075,18 +3087,19 @@ async def payment_paystack(callback_query: types.CallbackQuery, state: FSMContex
         supabase.table("payments").insert({
             "order_id": order_id,
             "restaurant_id": restaurant_id,
-            "amount": str(total_price),
+            **payment_amount_fields(charge),
             "provider": "Paystack",
             "status": "pending",
             "provider_reference": order_id,
             "paystack_reference": order_id,
-            "paystack_subaccount_code": restaurant_data["paystack_subaccount_code"]
+            "paystack_subaccount_code": restaurant_data["paystack_subaccount_code"],
+            "channel": "card",
         }).execute()
 
         await callback_query.message.answer(
             f"✅ Your order has been created and is pending payment.\n"
             f"Order ID: #{order_id[:8]}\n"
-            f"💰 Total: ₦{total_price:,.0f}\n\n"
+            f"{build_payment_breakdown_text(charge, 'telegram')}\n\n"
             f"Please complete your payment using the link below:\n{payment_url}\n\n"
             f"After Paystack confirms payment, your order will be sent to the kitchen.\n\n"
             f"<i>Powered by Chowlin 🍽️</i>"
@@ -3142,9 +3155,12 @@ async def payment_instant_transfer(callback_query: types.CallbackQuery, state: F
         await callback_query.answer()
         return
     amount = Decimal(str(order.get("total_amount") or data.get("total_price") or 0))
+    charge = details.get("charge") if isinstance(details, dict) else None
+    if not isinstance(charge, PaystackCharge):
+        charge = compute_paystack_charge(amount, "transfer", restaurant.get("commission_percentage"))
     try:
         supabase.table("payments").insert({
-            "order_id": order_id, "restaurant_id": restaurant_id, "amount": str(amount),
+            "order_id": order_id, "restaurant_id": restaurant_id, **payment_amount_fields(charge),
             "provider": "Paystack", "status": "pending", "provider_reference": details["reference"],
             "paystack_reference": details["reference"], "paystack_subaccount_code": restaurant["paystack_subaccount_code"],
             "account_number": details["account_number"], "account_name": details["account_name"],
@@ -3164,8 +3180,8 @@ async def payment_instant_transfer(callback_query: types.CallbackQuery, state: F
         try:
             await callback_query.message.answer(
                 f"Bank: {tg_escape(details['bank_name'])}\nAccount name: {tg_escape(details['account_name'])}\nAccount number:\n{tg_escape(details['account_number'])}\n"
-                f"Amount: ₦{amount:,.0f}\nExpires: {expires} WAT\n\n"
-                f"Transfer the exact amount. Your order is confirmed automatically once payment arrives. {transfer_customer_wording('telegram')}",
+                f"{build_payment_breakdown_text(charge, 'telegram')}\nExpires: {expires} WAT\n\n"
+                f"Transfer the exact amount shown above. Your order is confirmed automatically once payment arrives. {transfer_customer_wording('telegram')}",
                 reply_markup=keyboard,
             )
         except Exception:

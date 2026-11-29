@@ -1,0 +1,143 @@
+"""Exact Decimal assertions for the shared Paystack charge/split calculation."""
+
+import os
+import unittest
+from decimal import Decimal
+from unittest.mock import patch
+
+os.environ.setdefault("TOKEN", "123456:TEST_TOKEN")
+os.environ.setdefault("SUPABASE_URL", "https://example.supabase.co")
+os.environ.setdefault("SUPABASE_SERVICE_KEY", "test-service-key")
+
+import bot
+import paystack_transfer as pt
+
+
+TOTALS = (
+    "100", "1000", "2400", "2450", "2480", "2490", "2500",
+    "7700", "25000", "130000", "200000",
+)
+
+
+class FakeResponse:
+    status_code = 200
+
+    def json(self):
+        return {"status": True, "data": {"authorization_url": "https://checkout.example/x"}}
+
+
+class FakePaystackClient:
+    def __init__(self, captured):
+        self.captured = captured
+
+    async def post(self, url, headers=None, json=None):
+        self.captured.update(json or {})
+        self.captured["headers"] = headers
+        return FakeResponse()
+
+
+class ChargeFormulaTests(unittest.TestCase):
+    def test_all_boundaries_both_channels(self):
+        for channel in ("card", "transfer"):
+            for value in TOTALS:
+                with self.subTest(channel=channel, total=value):
+                    total = Decimal(value)
+                    charge = pt.compute_paystack_charge(total, channel)
+                    self.assertEqual(charge.commission, Decimal("0.00"))
+                    self.assertEqual(charge.commission_kobo, 0)
+                    # Zero commission: the subaccount receives the exact order total.
+                    self.assertEqual(charge.subaccount_share, total)
+                    self.assertEqual(charge.subaccount_share_kobo, int(total * 100))
+                    # The main account keeps the fee (and any commission).
+                    self.assertEqual(charge.transaction_charge_kobo, charge.paystack_fee_kobo)
+                    self.assertEqual(charge.transaction_charge_kobo,
+                                     charge.paystack_fee_kobo + charge.commission_kobo)
+                    self.assertEqual(charge.paystack_fee, pt.paystack_fee(charge.charged_amount, channel))
+                    net = charge.charged_amount - pt.paystack_fee(charge.charged_amount, channel)
+                    self.assertGreaterEqual(net, total)
+                    self.assertLessEqual(net, total + Decimal("0.01"))
+                    self.assertIsInstance(charge.charged_amount_kobo, int)
+
+    def test_exact_decimal_values(self):
+        expected = {
+            "1000": ("1015.23", "15.23", 1523),
+            "2400": ("2436.55", "36.55", 3655),
+            "2450": ("2487.31", "37.31", 3731),
+            "2480": ("2619.29", "139.29", 13929),
+            "2490": ("2629.45", "139.45", 13945),
+            "2500": ("2639.60", "139.60", 13960),
+            "7700": ("7918.79", "218.79", 21879),
+            "25000": ("25482.24", "482.24", 48224),
+            "130000": ("132000.00", "2000.00", 200000),
+            "200000": ("202000.00", "2000.00", 200000),
+        }
+        for value, (amount, fee, kobo) in expected.items():
+            for channel in ("card", "transfer"):
+                with self.subTest(channel=channel, total=value):
+                    charge = pt.compute_paystack_charge(Decimal(value), channel)
+                    self.assertEqual(charge.charged_amount, Decimal(amount))
+                    self.assertEqual(charge.paystack_fee, Decimal(fee))
+                    self.assertEqual(charge.transaction_charge_kobo, kobo)
+
+    def test_fee_formula_constants(self):
+        # Sub-2500 amounts waive the flat fee; larger amounts cap at 2000.
+        self.assertEqual(pt.paystack_fee(Decimal("100.00"), "card"), Decimal("1.50"))
+        self.assertEqual(pt.paystack_fee(Decimal("2499.99"), "card"), Decimal("37.50"))
+        self.assertEqual(pt.paystack_fee(Decimal("2500.00"), "card"), Decimal("137.50"))
+        self.assertEqual(pt.paystack_fee(Decimal("200000.00"), "transfer"), Decimal("2000.00"))
+
+    def test_commission_is_optional_per_restaurant(self):
+        for value in (None, 0, "0", Decimal("0")):
+            charge = pt.compute_paystack_charge(Decimal("1000"), "card", value)
+            self.assertEqual(charge.commission, Decimal("0.00"))
+            self.assertEqual(charge.transaction_charge_kobo, charge.paystack_fee_kobo)
+        charge = pt.compute_paystack_charge(Decimal("1000"), "card", "5")
+        self.assertEqual(charge.commission, Decimal("50.00"))
+        self.assertEqual(charge.paystack_fee, Decimal("15.23"))
+        self.assertEqual(charge.transaction_charge_kobo, 6523)
+        self.assertEqual(charge.subaccount_share_kobo, 95000)
+        self.assertEqual(charge.subaccount_share, Decimal("950.00"))
+
+    def test_payment_fields_and_breakdown(self):
+        charge = pt.compute_paystack_charge(Decimal("2400"), "card")
+        self.assertEqual(pt.payment_amount_fields(charge), {
+            "amount": "2436.55", "charged_amount": "2436.55",
+            "order_total": "2400.00", "fee": "36.55", "commission": "0.00",
+        })
+        for channel in ("telegram", "whatsapp"):
+            text = pt.build_payment_breakdown_text(charge, channel)
+            self.assertIn("Order total: ₦2,400.00", text)
+            self.assertIn("Payment processing fee (Paystack): ₦36.55", text)
+            self.assertIn("Total to pay: ₦2,436.55", text)
+
+
+class PayloadTests(unittest.IsolatedAsyncioTestCase):
+    async def test_card_payload_uses_charged_amount_and_account_bearer(self):
+        charge = pt.compute_paystack_charge(Decimal("2400"), "card")
+        captured = {}
+        with patch.object(bot, "PAYSTACK_SECRET_KEY", "test-secret"), \
+             patch.object(bot.http_clients, "get_paystack_client", lambda: FakePaystackClient(captured)):
+            url = await bot.create_paystack_payment_link("order-1", charge, "a@example.ng", "ACCT_x")
+        self.assertEqual(url, "https://checkout.example/x")
+        self.assertEqual(captured["amount"], 243655)
+        self.assertIsInstance(captured["amount"], int)
+        self.assertEqual(captured["subaccount"], "ACCT_x")
+        self.assertEqual(captured["transaction_charge"], 3655)
+        self.assertEqual(captured["bearer"], "account")
+
+    def test_transfer_payload_uses_charged_amount_and_account_bearer(self):
+        restaurant = {"id": "r1", "paystack_subaccount_code": "ACCT_x", "commission_percentage": "5"}
+        payload = pt.build_transfer_charge_payload(
+            {"id": "order-1", "total_amount": "1000", "restaurant_id": "r1", "order_channel": "whatsapp"},
+            restaurant, "a@example.ng",
+        )
+        charge = pt.compute_paystack_charge(Decimal("1000"), "transfer", "5")
+        self.assertEqual(payload["amount"], charge.charged_amount_kobo)
+        self.assertIsInstance(payload["amount"], int)
+        self.assertEqual(payload["subaccount"], "ACCT_x")
+        self.assertEqual(payload["transaction_charge"], charge.transaction_charge_kobo)
+        self.assertEqual(payload["bearer"], "account")
+
+
+if __name__ == "__main__":
+    unittest.main()
