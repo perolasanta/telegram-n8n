@@ -136,7 +136,7 @@ class FakeCallback:
         self.answer = AsyncMock()
 
 
-def confirm_patches(db, target_bot, kitchen, *, paystack=None):
+def confirm_patches(db, target_bot, kitchen, *, paystack=None, receipt=None):
     paystack = paystack or FakePaystack()
     return (
         patch.object(main_module, "supabase", db),
@@ -146,7 +146,7 @@ def confirm_patches(db, target_bot, kitchen, *, paystack=None):
         patch.object(main_module, "deduct_inventory_for_order", AsyncMock(return_value=[])),
         patch.object(main_module, "send_restock_alert", AsyncMock()),
         patch.object(main_module, "notify_order_customer", AsyncMock()),
-        patch.object(main_module, "send_order_receipt", AsyncMock()),
+        patch.object(main_module, "send_order_receipt", receipt or AsyncMock()),
         patch.object(main_module, "refresh_kitchen_order_board", AsyncMock()),
         patch.object(main_module, "http_clients", SimpleNamespace(get_paystack_client=lambda: paystack)),
     )
@@ -337,6 +337,94 @@ class StockConflictTests(unittest.IsolatedAsyncioTestCase):
             await bot_module.full_refund_stock_conflict(callback)
         refund.assert_not_awaited()
         callback.answer.assert_awaited_once_with("Not authorised", show_alert=True)
+
+
+class StrictQuery(Query):
+    """Query builder that rejects columns absent from the order_items fixture schema."""
+
+    ORDER_ITEM_COLUMNS = {
+        "id", "order_id", "menu_item_id", "quantity", "unit_price", "subtotal", "menu_items",
+    }
+
+    def _check(self, column):
+        if self.table_name == "order_items" and column not in self.ORDER_ITEM_COLUMNS:
+            raise RuntimeError(f"column order_items.{column} does not exist")
+
+    def select(self, fields):
+        for part in fields.split(","):
+            self._check(part.strip().split("(")[0])
+        return super().select(fields)
+
+    def eq(self, key, value):
+        self._check(key)
+        return super().eq(key, value)
+
+
+class StrictDB(FakeDB):
+    def table(self, name):
+        return StrictQuery(self, name)
+
+
+class PostConfirmationIsolationTests(unittest.IsolatedAsyncioTestCase):
+    def _shortage_free_db(self):
+        return StrictDB(order_items=[{
+            "order_id": REF, "menu_item_id": "item-1", "quantity": 1,
+            "menu_items": {"name": "Rice", "inventory_count": 5,
+                           "track_inventory": True, "is_available": True},
+        }])
+
+    async def test_strict_schema_confirmation_sends_one_kitchen_notification(self):
+        db = self._shortage_free_db()
+        target_bot, kitchen = FakeBot(), AsyncMock()
+        patches = confirm_patches(db, target_bot, kitchen)
+        result = await run_with(patches, main_module.confirm_paystack_payment(REF, "webhook", WEBHOOK))
+        self.assertEqual(result, {"status": "ok"})
+        kitchen.assert_awaited_once()
+
+    async def test_stock_check_failure_still_notifies_kitchen_and_logs_error(self):
+        db = self._shortage_free_db()
+        target_bot, kitchen = FakeBot(), AsyncMock()
+        patches = confirm_patches(db, target_bot, kitchen)
+        [patcher.start() for patcher in patches]
+        try:
+            with patch.object(main_module, "_find_stock_conflicts",
+                              AsyncMock(side_effect=RuntimeError("stock failed"))), \
+                 patch.object(main_module.logger, "error") as errors:
+                result = await main_module.confirm_paystack_payment(REF, "webhook", WEBHOOK)
+        finally:
+            for patcher in reversed(patches):
+                patcher.stop()
+        self.assertEqual(result, {"status": "ok"})
+        kitchen.assert_awaited_once()
+        joined = " ".join(str(call) for call in errors.call_args_list)
+        self.assertIn("stock_check", joined)
+        self.assertIn(REF, joined)
+
+    async def test_receipt_failure_does_not_prevent_kitchen_notification(self):
+        db = self._shortage_free_db()
+        target_bot = FakeBot()
+        events = []
+
+        async def kitchen_step(*_args, **_kwargs):
+            events.append("kitchen")
+
+        async def receipt_step(*_args, **_kwargs):
+            events.append("receipt")
+            raise RuntimeError("receipt failed")
+
+        kitchen = AsyncMock(side_effect=kitchen_step)
+        patches = confirm_patches(
+            db, target_bot, kitchen,
+            receipt=AsyncMock(side_effect=receipt_step),
+        )
+        with patch.object(main_module.logger, "error") as errors:
+            result = await run_with(patches, main_module.confirm_paystack_payment(REF, "webhook", WEBHOOK))
+        self.assertEqual(result, {"status": "ok"})
+        kitchen.assert_awaited_once()
+        self.assertEqual(events, ["kitchen", "receipt"])
+        joined = " ".join(str(call) for call in errors.call_args_list)
+        self.assertIn("receipt", joined)
+        self.assertIn(REF, joined)
 
 
 class CustomerRoutingTests(unittest.IsolatedAsyncioTestCase):

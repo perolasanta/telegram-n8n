@@ -201,9 +201,11 @@ sets status `reviewed` only and sends no messages.
 
 ### Stock conflicts on confirmed Paystack orders
 
-After the payment is confirmed, `_find_stock_conflicts()` reads the tenant's
-`order_items` with their current `menu_items` availability; a tracked item that
-is unavailable or short, or a failed inventory deduction, triggers
+After the payment is confirmed, `_find_stock_conflicts()` first verifies that
+the order belongs to the restaurant (`orders.id` plus `orders.restaurant_id`),
+then reads `order_items` by `order_id` only — `order_items` has no
+`restaurant_id` column. A tracked item that is unavailable or short, or a
+failed inventory deduction, triggers
 `_claim_stock_conflict()` (atomic `confirmed -> needs_review` claim with
 `refund_reference = "stock_conflict"`). The payment stays confirmed at the
 order level, but the normal kitchen order, receipt and customer confirmation are
@@ -221,11 +223,20 @@ cancels the order with `cancel_pending_order(..., allow_confirmed_online=True)`
 — which restores inventory only when `orders.inventory_deducted` is true — and
 sends channel-correct "item ran out / refund initiated / few business days"
 wording. The normal path uses the same `run_post_confirmation_flow()`.
-`tests/test_payment_alerts.py` covers both flows, duplicate webhooks, single-use
-buttons, role denials, the refund-failure release and originating-bot routing.
-No CHECK constraint on `payments.status` appears in `migrations/`; the review
-status values used (`late_payment`, `reviewed`, `needs_review`) are therefore
-handled in application code with no schema change.
+
+Every step after the atomic payment claim is isolated by `_post_confirm_step()`:
+stock check, stock-conflict claim/alert/notice, inventory deduction, restock
+alert, kitchen notification, customer notice, receipt, board refresh and the
+fee-drift task each run in their own `try`/`except`, logging an ERROR with the
+step name, order id and reference. A failing step never prevents the others;
+the kitchen notification is always attempted before receipt and board refresh,
+and the webhook returns 200 once the claim succeeded and the steps were
+attempted. `tests/test_payment_alerts.py` covers both flows, duplicate webhooks,
+single-use buttons, role denials, the refund-failure release, originating-bot
+routing, a strict-schema `order_items` fake, a failing stock check and a failing
+receipt. No CHECK constraint on `payments.status` appears in `migrations/`; the
+review status values used (`late_payment`, `reviewed`, `needs_review`) are
+therefore handled in application code with no schema change.
 
 ## WhatsApp functionality (implemented)
 
@@ -336,6 +347,7 @@ The old standalone `boted.py` and helper scripts mention `BOT_TOKEN` and `KITCHE
 - `prune_whatsapp_processed_messages()` runs daily at 03:30 WAT. It selects 1,000 rows at a time where `processed_at` (the timestamp column from migration 011) is older than 30 days, deletes them in chunks of 100 to stay within PostgREST URL limits, caps a run at 20,000 rows, and logs the number removed.
 - Migration 018 (`018_Add_Performance_Indexes.sql`) is additive and idempotent: only non-unique `CREATE INDEX IF NOT EXISTS` statements for the hot lookup predicates in the audit. It adds no data changes and does not use `CONCURRENTLY`.
 - Migration 019 (`019_Add_Paystack_Charge_Split.sql`) is additive and idempotent: adds `charged_amount`, `order_total`, `fee` and `commission` to `payments`, and `commission_percentage numeric DEFAULT 0` to `restaurants`, with `ADD COLUMN IF NOT EXISTS` and no data changes. It is required for full fee/commission reporting, but checkout no longer puts `commission_percentage` in any hot multi-column select; see Schema tolerance below.
+- `scripts/check_schema_contract.py` is a standalone pre-deploy checker (never imported by the app). On the VPS, source `.env` and run `python scripts/check_schema_contract.py`. It fetches `SUPABASE_URL/rest/v1/` with `apikey`/`Authorization` headers built from `SUPABASE_SERVICE_KEY` (the key is never printed), builds a table-to-columns map from the OpenAPI `definitions`, then AST-scans `bot.py`, `main.py`, `whatsapp.py`, `whatsapp_state.py`, `paystack_transfer.py` and `reports.py`. It collects string-literal columns from `.select()`, filter methods (`.eq/.neq/.in_/.gt/.gte/.lt/.lte/.is_/.like/.order`) and `.insert()/.update()/.upsert()` dict keys, checks top-level select columns and columns of known embeds, skips unresolvable syntax, prints `file:line table=.. column=..` for each mismatch and exits 1 (or prints `OK` and exits 0). It caught the `order_items.restaurant_id` bug; `tests/test_schema_contract.py` unit-tests the parser with fixture schemas only and never calls the live endpoint.
 
 ## Schema tolerance (a deploy may precede its migration)
 

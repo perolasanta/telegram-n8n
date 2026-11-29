@@ -754,14 +754,42 @@ async def _claim_late_payment_and_alert(reference: str, payment: dict) -> bool:
     return True
 
 
+async def _post_confirm_step(name: str, order_id: str, reference: str, func, *args, **kwargs):
+    """Run one post-confirmation step; a failure must not block the others."""
+    try:
+        return await func(*args, **kwargs)
+    except Exception as exc:
+        logger.error(
+            "Post-confirmation step %s failed order_id=%s reference=%s: %s",
+            name, order_id, reference, exc, exc_info=True,
+        )
+        return None
+
+
+async def _load_confirmed_order(order_id: str) -> dict:
+    order_result = supabase.table("orders").select(
+        "id, restaurant_id, telegram_user_id, customer_name, customer_contact, order_channel, "
+        "total_amount, restaurants(kitchen_chat_id, manager_telegram_id, "
+        "whatsapp_phone_number_id, whatsapp_access_token)"
+    ).eq("id", order_id).execute()
+    return order_result.data[0] if order_result.data else {}
+
+
 async def _find_stock_conflicts(order_id: str, restaurant_id: str | None) -> list[dict]:
-    """Items that cannot be fulfilled from current stock, tenant-scoped."""
-    query = supabase.table("order_items").select(
-        "menu_item_id, quantity, menu_items(name, inventory_count, track_inventory, is_available)"
-    ).eq("order_id", order_id)
+    """Items that cannot be fulfilled from current stock, tenant-scoped.
+
+    ``order_items`` has no ``restaurant_id`` column: the tenant is verified on
+    the parent order first, then its lines are read by ``order_id`` only.
+    """
     if restaurant_id:
-        query = query.eq("restaurant_id", restaurant_id)
-    rows = query.execute().data or []
+        owner = supabase.table("orders").select("id").eq(
+            "id", order_id
+        ).eq("restaurant_id", restaurant_id).execute()
+        if not owner.data:
+            return []
+    rows = supabase.table("order_items").select(
+        "menu_item_id, quantity, menu_items(name, inventory_count, track_inventory, is_available)"
+    ).eq("order_id", order_id).execute().data or []
     shortages = []
     for row in rows:
         item = row.get("menu_items") or {}
@@ -828,37 +856,36 @@ async def _send_stock_conflict_alert(target_bot, kitchen_chat_id, order_data: di
         logger.exception("Stock conflict alert failed order_id=%s", order_data.get("id"))
 
 
-async def run_post_confirmation_flow(order_id: str) -> dict:
-    """The single kitchen/notification/receipt/board path for a confirmed order."""
-    order_result = supabase.table("orders").select(
-        "id, restaurant_id, telegram_user_id, customer_name, customer_contact, order_channel, "
-        "total_amount, restaurants(kitchen_chat_id, manager_telegram_id, "
-        "whatsapp_phone_number_id, whatsapp_access_token)"
-    ).eq("id", order_id).execute()
-    order_data = order_result.data[0] if order_result.data else {}
+async def run_post_confirmation_flow(order_id: str, reference: str | None = None,
+                                     order_data: dict | None = None, target_bot=None) -> dict:
+    """Kitchen first, then customer/receipt/board, each step independently guarded."""
+    ref = reference or order_id
+    if order_data is None:
+        order_data = await _post_confirm_step(
+            "load_order", order_id, ref, _load_confirmed_order, order_id
+        ) or {}
     restaurant_id = order_data.get("restaurant_id")
-    kitchen_chat_id = (order_data.get("restaurants") or {}).get("kitchen_chat_id")
-    try:
-        target_bot = await get_bot_for_order(order_data)
-    except Exception:
-        target_bot = bot
-    try:
-        await send_order_to_kitchen_from_db(target_bot, order_id)
-    except Exception:
-        logger.exception("Paystack order kitchen notification failed order_id=%s", order_id)
-    try:
-        await notify_order_customer(
-            target_bot, order_data,
-            f"✅ Your payment for order #{str(order_id).replace('-', '')[:4].upper()} has been confirmed. "
-            "Your order has been sent to the kitchen. 🍳",
-        )
-        await send_order_receipt(target_bot, order_data, order_id)
-    except Exception:
-        logger.exception("Paystack order customer notification failed order_id=%s", order_id)
-    try:
-        await refresh_kitchen_order_board(target_bot, restaurant_id)
-    except Exception:
-        logger.exception("Paystack order board refresh failed order_id=%s", order_id)
+    if target_bot is None:
+        target_bot = await _post_confirm_step(
+            "resolve_bot", order_id, ref, get_bot_for_order, order_data
+        ) or bot
+
+    # The kitchen must be notified before the optional receipt/board steps.
+    await _post_confirm_step(
+        "kitchen_notification", order_id, ref,
+        send_order_to_kitchen_from_db, target_bot, order_id,
+    )
+    await _post_confirm_step(
+        "customer_notice", order_id, ref, notify_order_customer, target_bot, order_data,
+        f"✅ Your payment for order #{str(order_id).replace('-', '')[:4].upper()} has been confirmed. "
+        "Your order has been sent to the kitchen. 🍳",
+    )
+    await _post_confirm_step(
+        "receipt", order_id, ref, send_order_receipt, target_bot, order_data, order_id,
+    )
+    await _post_confirm_step(
+        "board_refresh", order_id, ref, refresh_kitchen_order_board, target_bot, restaurant_id,
+    )
     return order_data
 
 
@@ -1065,43 +1092,65 @@ async def confirm_paystack_payment(reference: str, source: str, webhook_data: di
     except Exception:
         target_bot = bot
 
-    # Check fulfilment before releasing the order to the kitchen. The payment is
-    # already confirmed; a shortfall only diverts the order to staff review.
-    shortages = await _find_stock_conflicts(order_id, restaurant_id)
+    # Every step after the atomic claim is isolated: one failure must not stop
+    # the kitchen notification or the remaining customer/board work.
+    try:
+        shortages = await _find_stock_conflicts(order_id, restaurant_id)
+    except Exception as exc:
+        logger.error(
+            "Post-confirmation step stock_check failed order_id=%s reference=%s: %s",
+            order_id, reference, exc, exc_info=True,
+        )
+        shortages = []
+
     deduction_error = None
     low_stock_items = []
     try:
-        low_stock_items = await deduct_inventory_for_order(order_id)
+        low_stock_items = await deduct_inventory_for_order(order_id) or []
     except Exception as exc:
         deduction_error = exc
-        logger.exception("Paystack inventory deduction failed order_id=%s", order_id)
+        logger.error(
+            "Post-confirmation step inventory_deduction failed order_id=%s reference=%s: %s",
+            order_id, reference, exc, exc_info=True,
+        )
+
     if shortages or deduction_error:
-        claimed = await _claim_stock_conflict(reference, restaurant_id)
+        claimed = await _post_confirm_step(
+            "stock_conflict_claim", order_id, reference,
+            _claim_stock_conflict, reference, restaurant_id,
+        )
         if claimed:
-            await _send_stock_conflict_alert(
-                target_bot, kitchen_chat_id, order_data, shortages, reference, deduction_error
+            await _post_confirm_step(
+                "stock_conflict_alert", order_id, reference,
+                _send_stock_conflict_alert, target_bot, kitchen_chat_id,
+                order_data, shortages, reference, deduction_error,
             )
-            try:
-                await notify_order_customer(
-                    target_bot, order_data,
-                    "An item in your order just ran out. The restaurant is reviewing and will contact you shortly.",
-                )
-            except Exception:
-                logger.exception("Stock conflict customer notice failed order_id=%s", order_id)
-        return {"status": "stock_conflict"}
+            await _post_confirm_step(
+                "stock_conflict_customer_notice", order_id, reference,
+                notify_order_customer, target_bot, order_data,
+                "An item in your order just ran out. The restaurant is reviewing and will contact you shortly.",
+            )
+            return {"status": "stock_conflict"}
 
+    await _post_confirm_step(
+        "restock_alert", order_id, reference,
+        send_restock_alert, target_bot, restaurant_id, kitchen_chat_id, low_stock_items,
+    )
+    await run_post_confirmation_flow(
+        order_id, reference=reference, order_data=order_data, target_bot=target_bot,
+    )
+
+    # Owner-only rate check; never allowed to turn a confirmation into a failure.
     try:
-        await send_restock_alert(target_bot, restaurant_id, kitchen_chat_id, low_stock_items)
-    except Exception as e:
-        logger.error(f"Failed inventory alert for Paystack order {order_id}: {e}", exc_info=True)
-
-    await run_post_confirmation_flow(order_id)
-
-    # The owner-only rate check runs outside the customer's confirmation path.
-    asyncio.create_task(_check_paystack_fee_drift(
-        data, payment, order_id, order_data.get("order_channel") or "unknown",
-        payment.get("channel") or "card",
-    ))
+        asyncio.create_task(_check_paystack_fee_drift(
+            data, payment, order_id, order_data.get("order_channel") or "unknown",
+            payment.get("channel") or "card",
+        ))
+    except Exception as exc:
+        logger.error(
+            "Post-confirmation step fee_drift_check failed order_id=%s reference=%s: %s",
+            order_id, reference, exc, exc_info=True,
+        )
     return {"status": "ok"}
 
 
