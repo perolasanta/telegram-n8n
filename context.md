@@ -122,7 +122,7 @@ The base tables predate the migration folder. The following is the application-l
 2. Table QR codes start a dine-in order. External QR codes start delivery/pickup selection. Dedicated delivery bots start a delivery session without a QR code and only offer pickup when `pickup_enabled` is true.
 3. Delivery accepts typed addresses or Telegram locations. Telegram attempts reverse geocoding with Nominatim and asks the customer to confirm a shared location.
 4. Customers browse active categories and available items, choose quantities, manage/clear a cart, and confirm the order.
-5. Composite items walk customers through modifier groups, selection limits, and optional modifier quantities. Selections are persisted in `order_item_modifiers`.
+5. Composite items use a shortened guided flow on both channels. Required groups with exactly as many available options as their minimum are auto-selected, optional groups sit behind one "Add extras?" question, quantity has 1/2/3 buttons (typed numbers still work), and one summary message ends with Add to cart / Change. A prior order of the same item for the same tenant/customer whose options are all still available offers "Same as last time". Selections are still persisted in `order_item_modifiers` in the original shape; see the composite subsections below.
 6. Payment choices follow the shared order-type rule: dine-in/pickup offer cash, bank transfer when bank details exist, and enabled Paystack; delivery offers bank transfer when configured, enabled Paystack, and Pay on Delivery only when the restaurant enables it. Cash Payment is never offered for delivery.
 7. Customers can use `/cancel`, `/history`, `/status`, and reorder from history after availability checks. Telegram sends PDF receipts after applicable orders and after confirmed Paystack webhooks.
 
@@ -177,6 +177,43 @@ preserved: delivery-bot lookups add `restaurant_id` when available and all
 later reads are scoped by the order's `restaurant_id`.
 `tests/test_check_payment_callback.py` covers acknowledgement order, timeout,
 exceptions, repeat taps, button removal and shared/delivery registration.
+
+### Composite ordering (both channels, shortened)
+
+The old one-group-at-a-time walk has been compressed. Both channels now re-fetch
+`modifier_groups`/`modifier_options` at the start of each unit and at every step,
+auto-select any required group whose available options equal its minimum, ask
+optional groups only behind one **Add extras?** question, and finish with a
+single summary (**Add to cart** / **Change**) instead of adding silently. If a
+required group has no available options, the customer is told the item cannot be
+ordered and offered Continue/Cancel for the rest of the cart. Quantity is chosen
+with 1/2/3 buttons (typed numbers still accepted) and a multi-select group's
+**Done** row/button appears only after its minimum is met; the maximum still
+stops selections. A previous order of the same item for the same tenant and
+customer, scoped by `restaurant_id` plus `customer_contact` (WhatsApp) or
+`telegram_user_id` (Telegram) and order channel, is looked up in one bounded
+query; if all of its saved options are still available, **Same as last time** /
+**Customise** is asked first, with the choices shown in plain text. Otherwise
+the unavailable option names are shown and the customise flow continues.
+
+- WhatsApp states: `configuring_modifiers`, `entering_modifier_qty`,
+  `confirming_repeat`, `confirming_extras`, `confirming_unavailable`,
+  `confirming_composite`. Reply ids: `repeat_same`, `repeat_custom`,
+  `extras_yes`, `extras_no`, `unavailable_continue`, `unavailable_cancel`,
+  `composite_add`, `composite_change`, `mod_back`, `qty:1..3` alongside the old
+  `mod:<group>:<option>`, `mod_done`, `mod_skip`, `mod_more`.
+- Telegram states: `CompositeOrderStates.walking_groups`, `entering_quantity`,
+  `confirming_repeat`, `confirming_extras`, `confirming_summary`. Callback ids:
+  `crepeat_same`, `crepeat_custom`, `cextras_yes`, `cextras_no`, `cadd`,
+  `cchange`, `mod_back` alongside the old `mod_pick:<id>`, `modqty_*`,
+  `mod_skip`, `mod_group_done`, which are still handled in their original state;
+  from any other state those old buttons get "Please start again". All callbacks
+  are well under Telegram's 64-byte limit.
+- Final `build_authoritative_cart()` validation, `MAX_COMPOSITE_UNITS`, the
+  `cart[item].modifiers` shape and `create_order_in_db()` are unchanged.
+  `tests/test_composite_fast_flow.py` covers the shortened counts, auto-select,
+  extras gating, same-as-last availability, pagination limits, Back/Done/max,
+  reply-id validation, summary length, unchanged shape and old Telegram ids.
 
 ### Late payments (charge.success after expiry or cancellation)
 
@@ -288,7 +325,7 @@ Use this as the implementation order. It reflects the feature delta observed in 
 5. ~~**Support delivery zones and totals.**~~ ✅ Done. Zone selection uses a WhatsApp interactive list (capped at `MAX_WHATSAPP_LIST_ROWS`). Zone fee is saved to state and added to `total_price` before order creation.
 6. ~~**Add catalog validation before order creation.**~~ ✅ Done. `build_authoritative_cart()` validates mapped items and inventory in batched queries, aggregates duplicate catalog lines, and reports invalid lines. Valid lines can proceed after a partial-cart confirmation in state `confirming_partial_cart`. Before bank-transfer order creation, stock conflicts are sent to the kitchen with the payment proof; the customer is told to keep the receipt while the restaurant resolves the issue.
 7. ~~**Add customer commands/menu actions that fit WhatsApp.**~~ ✅ Done except reorder (remaining). Exact whole-message commands are `MENU`, `HELP`, `STATUS`, `CANCEL`, and `ORDERS`; address/modifier text honors only exact `MENU` and `CANCEL`. MENU opens status, cancellation, recent-orders, and help actions. HELP explains shop icon → add items → View cart → Send. Pending cash, pay-on-delivery, and unconfirmed online orders can be cancelled after confirmation; confirmed online payments create a kitchen cancellation request, and orders already being prepared cannot be cancelled. Welcome, confirmation, and WhatsApp status messages include the MENU hint.
-8. ~~**Handle composite items.**~~ ✅ Done when `WHATSAPP_COMPOSITES_ENABLED=true`. Composite catalog items run through a modifier state machine using `configuring_modifiers` and `entering_modifier_qty`, and save the same `cart[item].modifiers` shape used by Telegram. The flow re-fetches current groups/options and applies `MAX_COMPOSITE_UNITS = 5` across a cart. With the flag unset or false, composite catalog items are rejected with an explanation.
+8. ~~**Handle composite items.**~~ ✅ Done when `WHATSAPP_COMPOSITES_ENABLED=true`. Composite catalog items use the shortened flow described under Telegram/WhatsApp composite sections: `configuring_modifiers`, `entering_modifier_qty`, `confirming_repeat`, `confirming_extras`, `confirming_unavailable` and `confirming_composite`. Groups/options are re-fetched at every step, `MAX_COMPOSITE_UNITS = 5` and all selection limits still apply, and the saved `cart[item].modifiers` shape is unchanged. With the flag unset or false, composite catalog items are rejected with an explanation.
 9. **Add a WhatsApp operations layer only if required.** Telegram kitchen controls, reports, inventory, subscription alerts, and kitchen board are deliberately Telegram-oriented. If staff must use WhatsApp, build explicit staff authorization and commands rather than exposing those controls to every customer number.
 
 ### WhatsApp message limits

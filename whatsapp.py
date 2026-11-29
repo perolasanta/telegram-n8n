@@ -229,9 +229,36 @@ def truncate(text, limit: int) -> str:
     return text[:limit - 1].rstrip() + "…"
 
 
-def build_modifier_rows(group_id: str, group: dict, options: list[dict], page: int = 0) -> tuple[list[dict], int, int]:
+def available_modifier_options(group: dict) -> list[dict]:
+    return [option for option in (group.get("modifier_options") or []) if option.get("is_available")]
+
+
+def modifier_pick(option: dict, quantity: int = 1) -> dict:
+    """Keep the saved cart[item].modifiers pick shape unchanged."""
+    return {
+        "option_id": option.get("id"),
+        "name": option.get("name", "Option"),
+        "price_delta": float(money(option.get("price_delta"))),
+        "quantity": int(quantity),
+    }
+
+
+def forced_modifier_picks(group: dict) -> list[dict] | None:
+    """Auto-pick a required group whose available options equal its minimum."""
+    minimum = int(group.get("min_select") or 0)
+    options = available_modifier_options(group)
+    if minimum > 0 and len(options) == minimum:
+        return [modifier_pick(option) for option in options]
+    return None
+
+
+def build_modifier_rows(group_id: str, group: dict, options: list[dict], page: int = 0,
+                        group_index: int = 0, total_groups: int = 1,
+                        done_allowed: bool = True) -> tuple[list[dict], int, int]:
     available_options = [option for option in options if option.get("is_available")]
-    controls = int(group.get("selection_mode") == "multi") + int(int(group.get("min_select") or 0) == 0)
+    optional = int(group.get("min_select") or 0) == 0
+    multi = group.get("selection_mode") == "multi"
+    controls = int(multi and done_allowed) + int(optional) + int(group_index > 0)
     base_page_size = max(1, MAX_WHATSAPP_LIST_ROWS - controls)
     page_size = base_page_size - 1 if len(available_options) > base_page_size else base_page_size
     page_size = max(1, page_size)
@@ -254,10 +281,12 @@ def build_modifier_rows(group_id: str, group: dict, options: list[dict], page: i
         if description:
             row["description"] = truncate(description, 72)
         rows.append(row)
-    if group.get("selection_mode") == "multi":
+    if multi and done_allowed:
         rows.append({"id": "mod_done", "title": truncate("Done", 24)})
-    if int(group.get("min_select") or 0) == 0:
+    if optional:
         rows.append({"id": "mod_skip", "title": truncate("Skip", 24)})
+    if group_index > 0:
+        rows.append({"id": "mod_back", "title": truncate("Back", 24)})
     if page < page_count - 1:
         rows.append({"id": "mod_more", "title": truncate("More options", 24)})
     return rows, page, page_count
@@ -276,6 +305,72 @@ def validate_group_selection(group: dict, picks: list[dict]) -> str | None:
 
 def can_skip_group(group: dict) -> bool:
     return int(group.get("min_select") or 0) == 0
+
+
+def has_required_group_without_options(groups: list[dict]) -> dict | None:
+    for group in groups or []:
+        if int(group.get("min_select") or 0) > 0 and not available_modifier_options(group):
+            return group
+    return None
+
+
+def required_groups_after_auto(groups: list[dict]) -> list[dict]:
+    """Required groups the customer still has to answer after forced picks."""
+    return [
+        group for group in groups or []
+        if int(group.get("min_select") or 0) > 0 and forced_modifier_picks(group) is None
+    ]
+
+
+def optional_groups_after_auto(groups: list[dict]) -> list[dict]:
+    return [group for group in groups or [] if int(group.get("min_select") or 0) == 0]
+
+
+def composite_interaction_count(groups: list[dict], *, extras: bool = False) -> int:
+    """Customer interactions for one item with the shortened flow."""
+    count = 0
+    for group in required_groups_after_auto(groups):
+        count += 1
+        if group.get("allow_quantity"):
+            count += 1
+        if group.get("selection_mode") == "multi":
+            count += 1
+    if optional_groups_after_auto(groups) and extras:
+        count += 1  # the single "Add extras?" tap when extras are wanted
+    return count + 1  # the final Add-to-cart tap
+
+
+def build_composite_summary(base_price, item_name: str, quantity: int, selections: dict,
+                            max_length: int = 1024) -> tuple[str, dict]:
+    """One summary message and the unchanged cart-line shape, priced with Decimal."""
+    unit_price = money(base_price)
+    lines = []
+    for picks in (selections or {}).values():
+        names = []
+        for pick in picks:
+            qty = max(1, int(pick.get("quantity") or 1))
+            delta = money(pick.get("price_delta")) * qty
+            unit_price += delta
+            label = truncate(str(pick.get("name", "Option")), 60)
+            names.append(f"{label} x{qty}" if qty > 1 else label)
+            lines.append(f"- {label}: +₦{float(delta):,.0f}")
+    extra = unit_price - money(base_price)
+    line = {
+        "name": item_name,
+        "price": float(unit_price),
+        "qty": 1,
+        "modifiers": selections,
+        "menu_item_id": None,
+    }
+    body_lines = [
+        f"*{truncate(item_name, 80)}* x{quantity}",
+        *lines[:8],
+        f"Extra cost: ₦{float(extra):,.0f}",
+        f"Line total: ₦{float(unit_price * quantity):,.0f}",
+    ]
+    if quantity > 1:
+        body_lines.append("These choices will be used for all units of this item.")
+    return truncate("\n".join(body_lines), max_length), line
 
 
 def parse_modifier_quantity(text: str) -> int | None:
@@ -1313,6 +1408,61 @@ async def begin_checkout(state, restaurant, from_number):
     await begin_delivery_or_pickup(state, restaurant, from_number)
 
 
+def describe_modifier_selections(selections: dict) -> str:
+    parts = []
+    for picks in (selections or {}).values():
+        for pick in picks:
+            name = truncate(str(pick.get("name", "Option")), 60)
+            quantity = int(pick.get("quantity") or 1)
+            parts.append(f"{name} x{quantity}" if quantity > 1 else name)
+    return ", ".join(parts[:12]) or "no extra choices"
+
+
+async def find_previous_modifier_selections(state, restaurant, from_number, menu_item_id, groups):
+    """One bounded query for this tenant/customer's last use of this item."""
+    result = state.supabase.table("orders").select(
+        "id, order_items(menu_item_id, order_item_modifiers("
+        "modifier_option_id, quantity, modifier_options(id, name, price_delta, is_available)))"
+    ).eq("restaurant_id", restaurant["id"]).eq(
+        "customer_contact", from_number
+    ).eq("order_channel", "whatsapp").order(
+        "created_at", desc=True
+    ).limit(20).execute()
+    for order in result.data or []:
+        for item in order.get("order_items") or []:
+            if item.get("menu_item_id") != menu_item_id:
+                continue
+            saved = item.get("order_item_modifiers") or []
+            if not saved:
+                continue
+            selections: dict = {}
+            unavailable = []
+            for row in saved:
+                option = row.get("modifier_options") or {}
+                if isinstance(option, list):
+                    option = option[0] if option else {}
+                if not isinstance(option, dict):
+                    continue
+                group_id = next(
+                    (
+                        group.get("id") for group in groups
+                        if any(o.get("id") == option.get("id") for o in group.get("modifier_options") or [])
+                    ),
+                    None,
+                )
+                if not option.get("is_available") or not group_id:
+                    unavailable.append(str(option.get("name") or "An option"))
+                    continue
+                selections.setdefault(group_id, []).append(
+                    modifier_pick(option, row.get("quantity") or 1)
+                )
+            if unavailable:
+                return None, unavailable
+            if selections:
+                return selections, []
+    return None, []
+
+
 async def fetch_composite_groups(state, menu_item_id, restaurant):
     result = state.supabase.table("modifier_groups").select(
         "id, menu_item_id, name, selection_mode, min_select, max_select, allow_quantity, display_order, "
@@ -1375,6 +1525,8 @@ async def next_composite_unit(state, restaurant, from_number):
         1 for unit in queue[1:]
         if unit.get("menu_item_id") == active_unit.get("menu_item_id")
     )
+    # Groups and their options are re-fetched before every decision: a required
+    # group with no options means this item cannot be ordered right now.
     groups = await fetch_composite_groups(state, active_unit.get("menu_item_id"), restaurant)
     active_unit = {
         **active_unit,
@@ -1384,6 +1536,9 @@ async def next_composite_unit(state, restaurant, from_number):
         "selections": {},
         "option_page": 0,
         "pending_option_id": None,
+        "extras_asked": False,
+        "auto_groups": [],
+        "walk_ids": [],
     }
     if not groups:
         menu_item = state.supabase.table("menu_items").select(
@@ -1402,65 +1557,157 @@ async def next_composite_unit(state, restaurant, from_number):
         await next_composite_unit(state, restaurant, from_number)
         return
 
-    unavailable_required = any(
-        int(group.get("min_select") or 0) > 0
-        and not any(option.get("is_available") for option in group.get("modifier_options") or [])
-        for group in groups
-    )
-    if unavailable_required:
-        await send_text(
+    if has_required_group_without_options(groups):
+        await state.update_data(active_unit=active_unit, modifier_note=None)
+        await state.set_state("confirming_unavailable")
+        await send_buttons(
             restaurant["whatsapp_phone_number_id"], restaurant["whatsapp_access_token"], from_number,
-            f"{truncate(active_unit.get('name', 'This item'), 100)} is temporarily unavailable.",
+            f"{truncate(active_unit.get('name', 'This item'), 100)} cannot be ordered right now "
+            "because a required option is unavailable. Continue with the rest of your cart?",
+            [
+                {"id": "unavailable_continue", "title": "Continue"},
+                {"id": "unavailable_cancel", "title": "Cancel item"},
+            ],
         )
-        await next_composite_unit(state, restaurant, from_number)
         return
 
-    await state.update_data(active_unit=active_unit, modifier_note=None)
+    # A required group with exactly as many available options as its minimum
+    # needs no question; the picks are stored in the normal selections shape.
+    selections = {}
+    auto_groups = []
+    walk_ids = []
+    for group in groups:
+        forced = forced_modifier_picks(group)
+        if forced is not None:
+            selections[group["id"]] = forced
+            auto_groups.append(group["id"])
+        elif int(group.get("min_select") or 0) > 0:
+            walk_ids.append(group["id"])
+    optional = [group["id"] for group in groups if int(group.get("min_select") or 0) == 0]
+    active_unit["selections"] = selections
+    active_unit["auto_groups"] = auto_groups
+    active_unit["walk_ids"] = walk_ids + optional
+    active_unit["required_walk_count"] = len(walk_ids)
+
+    previous, unavailable = await find_previous_modifier_selections(
+        state, restaurant, from_number, active_unit.get("menu_item_id"), groups
+    )
+    if previous:
+        active_unit["repeat_selections"] = previous
+        await state.update_data(active_unit=active_unit, modifier_note=None)
+        await state.set_state("confirming_repeat")
+        await send_buttons(
+            restaurant["whatsapp_phone_number_id"], restaurant["whatsapp_access_token"], from_number,
+            f"Same as last time for {truncate(active_unit.get('name', 'this item'), 80)}?\n"
+            f"{describe_modifier_selections(previous)}",
+            [
+                {"id": "repeat_same", "title": "Same as last time"},
+                {"id": "repeat_custom", "title": "Customise"},
+            ],
+        )
+        return
+    if unavailable:
+        await state.update_data(
+            active_unit=active_unit,
+            modifier_note=f"Not available any more: {truncate(', '.join(unavailable), 180)}. Please customise.",
+        )
     await state.set_state("configuring_modifiers")
     await render_modifier_group(state, restaurant, from_number)
 
 
 async def render_modifier_group(state, restaurant, from_number):
+    """Re-fetch groups and ask only the next group the customer must answer."""
     data = await state.get_data()
     active_unit = data.get("active_unit") or {}
     groups = await fetch_composite_groups(state, active_unit.get("menu_item_id"), restaurant)
-    group_index = int(active_unit.get("group_index") or 0)
-    if group_index >= len(groups):
+    by_id = {group.get("id"): group for group in groups}
+    walk_ids = active_unit.get("walk_ids") or [group.get("id") for group in groups]
+    index = int(active_unit.get("group_index") or 0)
+    if index >= len(walk_ids):
         await finish_composite_unit(state, restaurant, from_number)
         return
-    group = groups[group_index]
-    options = [option for option in group.get("modifier_options") or [] if option.get("is_available")]
-    if int(group.get("min_select") or 0) > 0 and not options:
-        await send_text(
-            restaurant["whatsapp_phone_number_id"], restaurant["whatsapp_access_token"], from_number,
-            f"{truncate(active_unit.get('name', 'This item'), 100)} is temporarily unavailable.",
-        )
-        await next_composite_unit(state, restaurant, from_number)
+    group = by_id.get(walk_ids[index])
+    if not group:
+        active_unit["group_index"] = index + 1
+        await state.update_data(active_unit=active_unit)
+        await render_modifier_group(state, restaurant, from_number)
         return
-    rows, page, _ = build_modifier_rows(group["id"], group, options, active_unit.get("option_page", 0))
+    selections = active_unit.get("selections") or {}
+    required_count = int(active_unit.get("required_walk_count") or 0)
+    optional_group = int(group.get("min_select") or 0) == 0
+    if optional_group and index >= required_count and not active_unit.get("extras_asked"):
+        active_unit["extras_pending"] = True
+        await state.update_data(active_unit=active_unit)
+        await state.set_state("confirming_extras")
+        await send_buttons(
+            restaurant["whatsapp_phone_number_id"], restaurant["whatsapp_access_token"], from_number,
+            f"Add extras for {truncate(active_unit.get('name', 'this item'), 80)}?",
+            [
+                {"id": "extras_yes", "title": "Yes, add extras"},
+                {"id": "extras_no", "title": "No thanks"},
+            ],
+        )
+        return
+    options = available_modifier_options(group)
+    forced = forced_modifier_picks(group)
+    if forced is not None and not selections.get(group["id"]):
+        selections[group["id"]] = forced
+        active_unit["auto_groups"] = list(active_unit.get("auto_groups") or []) + [group["id"]]
+        active_unit["selections"] = selections
+        active_unit["group_index"] = index + 1
+        await state.update_data(active_unit=active_unit, modifier_note="Required option added automatically.")
+        await render_modifier_group(state, restaurant, from_number)
+        return
+    if int(group.get("min_select") or 0) > 0 and not options:
+        await state.update_data(active_unit=active_unit, modifier_note=None)
+        await state.set_state("confirming_unavailable")
+        await send_buttons(
+            restaurant["whatsapp_phone_number_id"], restaurant["whatsapp_access_token"], from_number,
+            f"{truncate(active_unit.get('name', 'This item'), 100)} cannot be ordered right now. "
+            "Continue with the rest of your cart?",
+            [
+                {"id": "unavailable_continue", "title": "Continue"},
+                {"id": "unavailable_cancel", "title": "Cancel item"},
+            ],
+        )
+        return
+
+    minimum = int(group.get("min_select") or 0)
+    picks = selections.get(group["id"]) or []
+    rows, page, _ = build_modifier_rows(
+        group["id"], group, options, active_unit.get("option_page", 0),
+        group_index=index, total_groups=len(walk_ids),
+        done_allowed=len(picks) >= minimum,
+    )
     active_unit["option_page"] = page
+    active_unit["selections"] = selections
     await state.update_data(active_unit=active_unit)
-    prompt = "Choose one" if group.get("selection_mode") == "single" else "Choose one or more"
+    prompt = f"Choose {minimum}" if minimum else "Optional - choose one or more"
     body_lines = [
         f"{truncate(active_unit.get('name', 'Item'), 100)} (unit {active_unit.get('unit_no', 1)} of {active_unit.get('units_total', 1)})",
         truncate(group.get("name", "Choose an option"), 100),
-        prompt,
+        f"{prompt} (from {len(options)} available)",
     ]
-    selected = (active_unit.get("selections") or {}).get(group["id"], [])
-    if group.get("selection_mode") == "multi" and selected:
-        selected_names = [
-            f"{truncate(pick.get('name', 'Option'), 80)} x{pick.get('quantity', 1)}" if int(pick.get("quantity") or 1) > 1 else truncate(pick.get("name", "Option"), 100)
-            for pick in selected
-        ]
-        body_lines.append("Selected: " + ", ".join(selected_names))
+    chosen = [
+        f"{truncate(pick.get('name', 'Option'), 60)} x{pick.get('quantity', 1)}"
+        for group_picks in selections.values() for pick in group_picks
+    ]
+    if chosen:
+        body_lines.append("Choices so far: " + ", ".join(chosen[:6]))
+    auto_names = [
+        truncate(pick.get("name", "Option"), 60)
+        for group_id in active_unit.get("auto_groups") or []
+        for pick in selections.get(group_id, [])
+    ]
+    if auto_names:
+        body_lines.append("Auto-added: " + ", ".join(auto_names[:6]))
     note = data.get("modifier_note")
     if note:
         body_lines.insert(0, truncate(note, 200))
         await state.update_data(modifier_note=None)
-    body = truncate("\n".join(body_lines), 1000)
     await send_list(
         restaurant["whatsapp_phone_number_id"], restaurant["whatsapp_access_token"], from_number,
-        body, "Choose", rows,
+        truncate("\n".join(body_lines), 1000), "Choose", rows,
     )
 
 
@@ -1524,36 +1771,32 @@ async def finish_composite_unit(state, restaurant, from_number):
                 "quantity": int(pick.get("quantity") or 1),
             })
         refreshed_selections[group_id] = refreshed_picks
-    cart_key, line, _ = build_composite_cart_line(menu_item, refreshed_selections)
-    cart = data.get("cart") or {}
-    cart[cart_key] = line
-    same_units, _ = filter_same_composite_units(
-        data.get("composite_queue") or [], menu_item["id"]
+    # One summary, then a single Add tap. The cart-line shape is unchanged.
+    quantity = max(1, int(active_unit.get("units_total") or 1))
+    summary, line = build_composite_summary(
+        menu_item["price"], active_unit.get("name") or menu_item["name"],
+        quantity, refreshed_selections,
     )
-    if same_units:
-        same_for_all_template = {
-            "menu_item": {
-                "id": menu_item["id"],
-                "name": menu_item["name"],
-                "price": float(money(menu_item.get("price"))),
-            },
-            "selections": refreshed_selections,
-        }
-        await state.update_data(
-            cart=cart, active_unit=None, same_for_all_template=same_for_all_template
-        )
-        await state.set_state("confirming_same_for_all")
-        await send_buttons(
-            restaurant["whatsapp_phone_number_id"], restaurant["whatsapp_access_token"], from_number,
-            "Use these choices for the remaining units of this item?",
-            [
-                {"id": "same_all", "title": "Same for all"},
-                {"id": "customize_each", "title": "Customize each"},
-            ],
-        )
-        return
-    await state.update_data(cart=cart, active_unit=None, same_for_all_template=None)
-    await next_composite_unit(state, restaurant, from_number)
+    line["menu_item_id"] = menu_item["id"]
+    preview = {
+        **active_unit,
+        "preview_line": line,
+        "preview_selections": refreshed_selections,
+        "preview_menu_item": {
+            "id": menu_item["id"], "name": menu_item["name"],
+            "price": float(money(menu_item.get("price"))),
+        },
+    }
+    await state.update_data(active_unit=preview, modifier_note=None)
+    await state.set_state("confirming_composite")
+    await send_buttons(
+        restaurant["whatsapp_phone_number_id"], restaurant["whatsapp_access_token"], from_number,
+        summary,
+        [
+            {"id": "composite_add", "title": "Add to cart"},
+            {"id": "composite_change", "title": "Change"},
+        ],
+    )
 
 
 async def apply_same_composite_to_queue(state, restaurant, from_number):
@@ -1620,6 +1863,7 @@ async def submit_authoritative_cart(cart, composites, problems, state, restauran
             for item in composites
         ] if WHATSAPP_COMPOSITES_ENABLED else [],
         composite_queue=[], active_unit=None, same_for_all_template=None,
+        modifier_note=None,
     )
     if problems:
         await state.set_state("confirming_partial_cart")
@@ -1724,11 +1968,17 @@ async def handle_modifier_reply(reply_id, state, restaurant, from_number):
     data = await state.get_data()
     active_unit = data.get("active_unit") or {}
     groups = await fetch_composite_groups(state, active_unit.get("menu_item_id"), restaurant)
+    by_id = {group.get("id"): group for group in groups}
+    walk_ids = active_unit.get("walk_ids") or [group.get("id") for group in groups]
     group_index = int(active_unit.get("group_index") or 0)
-    if group_index >= len(groups):
+    if group_index >= len(walk_ids):
         await finish_composite_unit(state, restaurant, from_number)
         return
-    group = groups[group_index]
+    group = by_id.get(walk_ids[group_index])
+    if not group:
+        await state.update_data(modifier_note="Please choose from the current list.")
+        await render_modifier_group(state, restaurant, from_number)
+        return
     group_id = group.get("id")
     selections = active_unit.get("selections") or {}
     picks = selections.get(group_id, [])
@@ -1749,6 +1999,13 @@ async def handle_modifier_reply(reply_id, state, restaurant, from_number):
             await render_modifier_group(state, restaurant, from_number)
             return
         await advance_composite_group(state, restaurant, from_number, active_unit)
+        return
+    if reply_id == "mod_back":
+        active_unit["group_index"] = max(0, group_index - 1)
+        active_unit["option_page"] = 0
+        active_unit["pending_option_id"] = None
+        await state.update_data(active_unit=active_unit, modifier_note=None)
+        await render_modifier_group(state, restaurant, from_number)
         return
     if reply_id == "mod_more":
         _, _, page_count = build_modifier_rows(
@@ -1780,9 +2037,14 @@ async def handle_modifier_reply(reply_id, state, restaurant, from_number):
         active_unit["pending_option_id"] = option["id"]
         await state.update_data(active_unit=active_unit)
         await state.set_state("entering_modifier_qty")
-        await send_text(
+        await send_buttons(
             restaurant["whatsapp_phone_number_id"], restaurant["whatsapp_access_token"], from_number,
-            f"How many {truncate(option.get('name', 'items'), 100)} ({truncate(option.get('unit_label') or 'units', 40)})? Reply with a number from 1 to 20.",
+            f"How many {truncate(option.get('name', 'items'), 100)} ({truncate(option.get('unit_label') or 'units', 40)})?",
+            [
+                {"id": "qty:1", "title": "1"},
+                {"id": "qty:2", "title": "2"},
+                {"id": "qty:3", "title": "3"},
+            ],
         )
         return
 
@@ -1801,10 +2063,11 @@ async def handle_modifier_reply(reply_id, state, restaurant, from_number):
         await render_modifier_group(state, restaurant, from_number)
 
 
-async def handle_modifier_quantity(msg, state, restaurant, from_number):
-    text_data = msg.get("text") or {}
-    body = text_data.get("body") or "" if isinstance(text_data, dict) else ""
-    quantity = parse_modifier_quantity(body)
+async def handle_modifier_quantity(msg, state, restaurant, from_number, quantity=None):
+    if quantity is None:
+        text_data = msg.get("text") or {}
+        body = text_data.get("body") or "" if isinstance(text_data, dict) else ""
+        quantity = parse_modifier_quantity(body)
     if quantity is None:
         await send_text(
             restaurant["whatsapp_phone_number_id"], restaurant["whatsapp_access_token"], from_number,
@@ -1814,12 +2077,14 @@ async def handle_modifier_quantity(msg, state, restaurant, from_number):
     data = await state.get_data()
     active_unit = data.get("active_unit") or {}
     groups = await fetch_composite_groups(state, active_unit.get("menu_item_id"), restaurant)
+    by_id = {group.get("id"): group for group in groups}
+    walk_ids = active_unit.get("walk_ids") or [group.get("id") for group in groups]
     group_index = int(active_unit.get("group_index") or 0)
-    if group_index >= len(groups):
+    if group_index >= len(walk_ids):
         await state.set_state("configuring_modifiers")
         await finish_composite_unit(state, restaurant, from_number)
         return
-    group = groups[group_index]
+    group = by_id.get(walk_ids[group_index]) or {}
     option_id = active_unit.get("pending_option_id")
     option = await fetch_modifier_option(state, option_id, group.get("id"), restaurant)
     if not option or not option.get("is_available"):
@@ -2278,8 +2543,124 @@ async def handle_command_reply(reply_id, state, restaurant, from_number, supabas
         await send_cancellable_orders(state, restaurant, from_number, supabase)
 
 
+async def handle_composite_state_reply(reply_id, state, restaurant, from_number, current_state):
+    """Validate replies for the new summary/extras/unavailable steps."""
+    data = await state.get_data()
+    active_unit = data.get("active_unit") or {}
+    if current_state == "confirming_repeat":
+        if reply_id not in {"repeat_same", "repeat_custom"}:
+            await send_buttons(
+                restaurant["whatsapp_phone_number_id"], restaurant["whatsapp_access_token"], from_number,
+                "Please choose Same as last time or Customise.",
+                [
+                    {"id": "repeat_same", "title": "Same as last time"},
+                    {"id": "repeat_custom", "title": "Customise"},
+                ],
+            )
+            return True
+        previous = active_unit.get("repeat_selections") or {}
+        if reply_id == "repeat_same" and previous:
+            active_unit["selections"] = previous
+            active_unit["repeat_selections"] = None
+            await state.update_data(active_unit=active_unit, modifier_note=None)
+            await state.set_state("configuring_modifiers")
+            await finish_composite_unit(state, restaurant, from_number)
+        else:
+            active_unit["repeat_selections"] = None
+            await state.update_data(active_unit=active_unit, modifier_note=None)
+            await state.set_state("configuring_modifiers")
+            await render_modifier_group(state, restaurant, from_number)
+        return True
+    if current_state == "confirming_extras":
+        if reply_id not in {"extras_yes", "extras_no"}:
+            await send_buttons(
+                restaurant["whatsapp_phone_number_id"], restaurant["whatsapp_access_token"], from_number,
+                "Please choose Yes or No for extras.",
+                [
+                    {"id": "extras_yes", "title": "Yes, add extras"},
+                    {"id": "extras_no", "title": "No thanks"},
+                ],
+            )
+            return True
+        active_unit["extras_asked"] = True
+        if reply_id == "extras_no":
+            active_unit["group_index"] = len(active_unit.get("walk_ids") or [])
+        await state.update_data(active_unit=active_unit, modifier_note=None)
+        await state.set_state("configuring_modifiers")
+        await render_modifier_group(state, restaurant, from_number)
+        return True
+    if current_state == "confirming_unavailable":
+        if reply_id not in {"unavailable_continue", "unavailable_cancel"}:
+            await send_text(
+                restaurant["whatsapp_phone_number_id"], restaurant["whatsapp_access_token"], from_number,
+                "Please choose Continue or Cancel item.",
+            )
+            return True
+        await state.update_data(active_unit=None, modifier_note=None)
+        await state.set_state("configuring_modifiers")
+        if reply_id == "unavailable_cancel":
+            await next_composite_unit(state, restaurant, from_number)
+        else:
+            await next_composite_unit(state, restaurant, from_number)
+        return True
+    if current_state == "confirming_composite":
+        if reply_id not in {"composite_add", "composite_change"}:
+            await send_text(
+                restaurant["whatsapp_phone_number_id"], restaurant["whatsapp_access_token"], from_number,
+                "Please choose Add to cart or Change.",
+            )
+            return True
+        if reply_id == "composite_change":
+            unit = {
+                "menu_item_id": active_unit.get("menu_item_id"),
+                "name": active_unit.get("name", "Item"),
+            }
+            queue = list(data.get("composite_queue") or [])
+            queue.insert(0, unit)
+            await state.update_data(
+                composite_queue=queue, active_unit=None, same_for_all_template=None
+            )
+            await state.set_state("configuring_modifiers")
+            await next_composite_unit(state, restaurant, from_number)
+            return True
+        line = active_unit.get("preview_line") or {}
+        selections = active_unit.get("preview_selections") or {}
+        menu_item = active_unit.get("preview_menu_item") or {}
+        cart = dict(data.get("cart") or {})
+        cart_key, cart_line, _ = build_composite_cart_line(menu_item, selections)
+        cart[cart_key] = cart_line
+        queue = list(data.get("composite_queue") or [])
+        if int(active_unit.get("units_total") or 1) > 1:
+            same_units, remaining_queue = filter_same_composite_units(queue, menu_item.get("id"))
+            for _unit in same_units:
+                extra_key, extra_line, _ = build_composite_cart_line(menu_item, selections)
+                cart[extra_key] = extra_line
+            queue = remaining_queue
+        await state.update_data(
+            cart=cart, composite_queue=queue, active_unit=None,
+            same_for_all_template=None, modifier_note=None,
+        )
+        await state.set_state("configuring_modifiers")
+        await next_composite_unit(state, restaurant, from_number)
+        return True
+    return False
+
+
 async def handle_interactive(msg, state, restaurant, from_number, supabase, bot, current_state):
     reply_id = interactive_reply_id(msg)
+    if current_state in {"confirming_repeat", "confirming_extras", "confirming_unavailable", "confirming_composite"}:
+        if await handle_composite_state_reply(reply_id, state, restaurant, from_number, current_state):
+            return
+    if current_state == "entering_modifier_qty" and isinstance(reply_id, str) and reply_id.startswith("qty:"):
+        raw = reply_id.partition(":")[2]
+        if raw.isdigit() and 1 <= int(raw) <= 20:
+            await handle_modifier_quantity(msg, state, restaurant, from_number, quantity=int(raw))
+        else:
+            await send_text(
+                restaurant["whatsapp_phone_number_id"], restaurant["whatsapp_access_token"], from_number,
+                "Please choose 1, 2 or 3, or type a number from 1 to 20.",
+            )
+        return
     if isinstance(reply_id, str) and (reply_id.startswith("mod:") or reply_id in {"mod_done", "mod_skip", "mod_more"}):
         if current_state == "configuring_modifiers":
             await handle_modifier_reply(reply_id, state, restaurant, from_number)
