@@ -184,6 +184,7 @@ def compute_paystack_charge(order_total_decimal: Any, channel: str,
     )
 
 
+
 def _stored_charged_amount_kobo(db, reference: Any, restaurant_id: Any = None,
                                  flow: str | None = None) -> int | None:
     """Read the amount persisted on the payment row, tenant-scoped when possible."""
