@@ -238,7 +238,10 @@ class CallbackHandlerAuthorizationTests(unittest.IsolatedAsyncioTestCase):
              self.assertLogs(level="WARNING"):
             await bot_module.check_instant_transfer(cb)
         confirm.assert_not_awaited()
-        cb.answer.assert_awaited_once_with("Not authorised", show_alert=True)
+        # Check payment now acknowledges the tap first, then denies the action.
+        self.assertEqual(cb.answer.await_count, 2)
+        self.assertEqual(cb.answer.await_args.args, ("Not authorised",))
+        self.assertEqual(cb.answer.await_args.kwargs, {"show_alert": True})
 
     async def test_accept_mismatch_rejects_non_manager_without_changing_state(self):
         cb = FakeCallback("psaccept_ref-123", 1, KITCHEN_A)

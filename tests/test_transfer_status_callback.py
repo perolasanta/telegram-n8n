@@ -55,8 +55,20 @@ class FakeDB:
         return Query(self, name)
 
 
-class FakeMessage:
+class FakeBot:
     def __init__(self):
+        self.edit_message_text = AsyncMock()
+
+
+class FakeMessage:
+    def __init__(self, bot):
+        self.chat = type("Chat", (), {"id": 42})()
+        self.message_id = 7
+        self.text = "Transfer details"
+        self.caption = None
+        self.photo = None
+        self.bot = bot
+        self.answer = AsyncMock()
         self.edit_reply_markup = AsyncMock()
 
 
@@ -64,7 +76,8 @@ class FakeCallback:
     def __init__(self, fixture):
         self.data = "pcheck_order-12345678"
         self.from_user = type("User", (), {"id": 42})()
-        self.message = FakeMessage()
+        self.bot = FakeBot()
+        self.message = FakeMessage(self.bot)
         self.answer = AsyncMock()
         self.fixture = fixture  # Shared and dedicated delivery bots use the same dispatcher.
 
@@ -88,10 +101,13 @@ class TransferStatusCallbackTests(unittest.IsolatedAsyncioTestCase):
                     with patch.object(bot_module, "supabase", fake_db), \
                          patch("main.confirm_paystack_payment", AsyncMock()) as verify:
                         await bot_module.check_instant_transfer(callback)
-                    reply = callback.answer.await_args.args[0]
+                    reply = callback.answer.await_args_list[-1].args[0]
                     self.assertIn(phrase.lower(), reply.lower())
                     verify.assert_not_awaited()
-                    callback.message.edit_reply_markup.assert_awaited_once_with(reply_markup=None)
+                    edit = callback.bot.edit_message_text
+                    edit.assert_awaited_once()
+                    self.assertIsNone(edit.await_args.kwargs["reply_markup"])
+                    self.assertIn(phrase.lower(), edit.await_args.kwargs["text"].lower())
 
     async def test_whatsapp_status_uses_current_confirmed_order_status(self):
 

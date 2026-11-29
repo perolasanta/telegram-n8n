@@ -39,6 +39,21 @@ FEE_CONFIG: dict[str, dict[str, Decimal]] = {
 
 KOBO = Decimal("0.01")
 
+# A deploy can reach production before its migration. Only one warning per
+# process is needed for each optional column group, even under heavy traffic.
+_PAYMENT_LEGACY_WARNING_EMITTED = False
+
+
+def is_missing_column_error(exc: Exception) -> bool:
+    """Recognise PostgreSQL/PostgREST missing-column failures (SQLSTATE 42703)."""
+    code = getattr(exc, "code", None)
+    if code is not None and str(code) == "42703":
+        return True
+    text = " ".join(str(part or "") for part in (
+        getattr(exc, "message", None), getattr(exc, "details", None), exc,
+    )).lower()
+    return "42703" in text or "does not exist" in text
+
 
 class PaystackAmountMismatch(RuntimeError):
     """The kobo about to be sent differs from the stored payment row amount."""
@@ -172,14 +187,29 @@ def compute_paystack_charge(order_total_decimal: Any, channel: str,
 def _stored_charged_amount_kobo(db, reference: Any, restaurant_id: Any = None,
                                  flow: str | None = None) -> int | None:
     """Read the amount persisted on the payment row, tenant-scoped when possible."""
-    query = db.table("payments").select("charged_amount, amount").eq(
-        "paystack_reference", str(reference)
-    )
-    if restaurant_id is not None:
-        query = query.eq("restaurant_id", restaurant_id)
-    if flow is not None:
-        query = query.eq("channel", flow)
-    rows = (query.limit(1).execute().data or [])
+    def read(columns: str, with_channel: bool = True):
+        query = db.table("payments").select(columns).eq(
+            "paystack_reference", str(reference)
+        )
+        if restaurant_id is not None:
+            query = query.eq("restaurant_id", restaurant_id)
+        if flow is not None and with_channel:
+            query = query.eq("channel", flow)
+        return (query.limit(1).execute().data or [])
+
+    try:
+        rows = read("charged_amount, amount")
+    except Exception as exc:
+        if not is_missing_column_error(exc):
+            raise
+        # Older schemas have neither the fee-split columns nor `channel`.
+        # `amount` still holds the exact charged amount in the legacy row.
+        try:
+            rows = read("amount")
+        except Exception as nested:
+            if not is_missing_column_error(nested):
+                raise
+            rows = read("amount", with_channel=False)
     if not rows:
         return None
     row = rows[0]
@@ -237,6 +267,46 @@ def payment_amount_fields(charge: PaystackCharge) -> dict[str, str]:
         "fee": str(charge.paystack_fee),
         "commission": str(charge.commission),
     }
+
+
+def legacy_payment_amount_fields(charge: PaystackCharge) -> dict[str, str]:
+    """Pre-migration money columns: `amount` keeps the exact charged amount."""
+    return {"amount": str(charge.charged_amount)}
+
+
+def payment_insert_rows(charge: PaystackCharge, order_id, restaurant_id,
+                        subaccount_code, channel: str) -> tuple[dict, dict]:
+    """Return (current, legacy) payment rows with the same order and amount."""
+    base = {
+        "order_id": order_id,
+        "restaurant_id": restaurant_id,
+        "provider": "Paystack",
+        "status": "pending",
+        "provider_reference": order_id,
+        "paystack_reference": order_id,
+        "paystack_subaccount_code": subaccount_code,
+    }
+    current = {**base, **payment_amount_fields(charge), "channel": channel}
+    legacy = {**base, **legacy_payment_amount_fields(charge)}
+    return current, legacy
+
+
+def insert_payment_with_schema_fallback(db, row: dict, legacy_row: dict):
+    """Insert a payment row, retrying with older columns if the schema lags.
+
+    The retry is only for a missing-column error (SQLSTATE 42703); any other
+    failure is re-raised so callers keep their existing failure handling.
+    """
+    global _PAYMENT_LEGACY_WARNING_EMITTED
+    try:
+        return db.table("payments").insert(row).execute()
+    except Exception as exc:
+        if not is_missing_column_error(exc):
+            raise
+        if not _PAYMENT_LEGACY_WARNING_EMITTED:
+            _PAYMENT_LEGACY_WARNING_EMITTED = True
+            logging.warning("Paystack charge columns unavailable, using legacy payment columns")
+        return db.table("payments").insert(legacy_row).execute()
 
 
 def build_payment_breakdown_text(charge: PaystackCharge, channel: str = "telegram") -> str:

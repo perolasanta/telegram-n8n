@@ -36,7 +36,8 @@ from paystack_transfer import (
     build_payment_breakdown_text,
     compute_paystack_charge,
     create_transfer_charge,
-    payment_amount_fields,
+    insert_payment_with_schema_fallback,
+    payment_insert_rows,
     transfer_customer_wording,
 )
 
@@ -69,6 +70,85 @@ dp.include_router(router)
 
 # Supabase client
 supabase: Client = create_client(SUPABASE_URL, SUPABASE_SERVICE_KEY)
+
+
+# ========== OPTIONAL-SCHEMA TOLERANCE ==========
+
+_COMMISSION_COLUMN_WARNING_EMITTED = False
+
+
+async def get_restaurant_commission_percentage(restaurant_id) -> Decimal:
+    """Read the optional commission column, defaulting to zero if it is absent.
+
+    Migration 019 can land after the application deploy. Keeping this one
+    column out of hot multi-column selects means a missing column only costs
+    the commission (which defaults to zero) instead of the whole request.
+    """
+    global _COMMISSION_COLUMN_WARNING_EMITTED
+    try:
+        result = supabase.table("restaurants").select(
+            "commission_percentage"
+        ).eq("id", restaurant_id).limit(1).execute()
+        value = result.data[0].get("commission_percentage") if result.data else None
+        return Decimal(str(value or 0))
+    except Exception:
+        if not _COMMISSION_COLUMN_WARNING_EMITTED:
+            _COMMISSION_COLUMN_WARNING_EMITTED = True
+            logging.warning("commission_percentage column unavailable, defaulting to 0")
+        return Decimal(0)
+
+
+# Columns introduced by the recent additive migrations. Kept in one place so
+# the startup probe and the deployment notes cannot drift apart.
+RECENT_MIGRATION_COLUMNS = (
+    ("restaurants", "last_daily_report_cutoff", "016_Add_Daily_Report_Cutoff.sql"),
+    ("payments", "account_number", "017_Add_Paystack_Transfer_Fields.sql"),
+    ("payments", "account_name", "017_Add_Paystack_Transfer_Fields.sql"),
+    ("payments", "bank_name", "017_Add_Paystack_Transfer_Fields.sql"),
+    ("payments", "expires_at", "017_Add_Paystack_Transfer_Fields.sql"),
+    ("payments", "channel", "017_Add_Paystack_Transfer_Fields.sql"),
+    ("payments", "refund_reference", "017_Add_Paystack_Transfer_Fields.sql"),
+    ("payments", "refunded_at", "017_Add_Paystack_Transfer_Fields.sql"),
+    ("payments", "charged_amount", "019_Add_Paystack_Charge_Split.sql"),
+    ("payments", "order_total", "019_Add_Paystack_Charge_Split.sql"),
+    ("payments", "fee", "019_Add_Paystack_Charge_Split.sql"),
+    ("payments", "commission", "019_Add_Paystack_Charge_Split.sql"),
+    ("restaurants", "commission_percentage", "019_Add_Paystack_Charge_Split.sql"),
+)
+_SCHEMA_PROBE_TIMEOUT = 5
+
+
+async def check_recent_migration_columns(db=None) -> list[str]:
+    """Probe one recent column at a time; log one warning if any are absent.
+
+    Never raises and never blocks startup: the caller runs this in a background
+    task, and the whole scan is capped at a few seconds.
+    """
+    database = db or supabase
+    missing: list[str] = []
+
+    async def probe(table: str, column: str):
+        await asyncio.to_thread(
+            lambda: database.table(table).select(column).limit(1).execute()
+        )
+
+    async def scan():
+        for table, column, migration in RECENT_MIGRATION_COLUMNS:
+            try:
+                await probe(table, column)
+            except Exception:
+                missing.append(f"{table}.{column} ({migration})")
+        return missing
+
+    try:
+        await asyncio.wait_for(scan(), timeout=_SCHEMA_PROBE_TIMEOUT)
+    except asyncio.TimeoutError:
+        missing.append(f"schema probe timed out after {_SCHEMA_PROBE_TIMEOUT}s")
+    except Exception as exc:
+        missing.append(f"schema probe failed ({type(exc).__name__})")
+    if missing:
+        logging.warning("Missing recent migration columns: %s", "; ".join(missing))
+    return missing
 
 
 # ========== CALLBACK IDENTITY CHECKS ==========
@@ -830,6 +910,7 @@ async def cancel_pending_order(
     customer_contact=None,
     restaurant_id=None,
     allow_unconfirmed_online=False,
+    allow_confirmed_online=False,
 ) -> dict:
     query = supabase.table("orders").select(
         "id, restaurant_id, telegram_user_id, customer_contact, order_status, payment_method, payment_status, "
@@ -858,7 +939,8 @@ async def cancel_pending_order(
     if not order:
         return result("not_found")
     permitted_unconfirmed_online = allow_unconfirmed_online and order.get("payment_status") != "confirmed"
-    if not (can_self_cancel(order) or permitted_unconfirmed_online):
+    permitted_confirmed_online = allow_confirmed_online and order.get("payment_status") == "confirmed"
+    if not (can_self_cancel(order) or permitted_unconfirmed_online or permitted_confirmed_online):
         if (
             order.get("payment_method") in {"Cash Payment", "Pay on Delivery"}
             and order.get("order_status") != "pending"
@@ -1151,7 +1233,7 @@ async def create_paystack_subaccount(restaurant_id: str) -> dict:
         raise ValueError("Paystack is not configured")
 
     restaurant = supabase.table("restaurants")\
-        .select("name, bank_name, account_number, account_name, commission_percentage")\
+        .select("name, bank_name, account_number, account_name")\
         .eq("id", restaurant_id).execute()
 
     if not restaurant.data:
@@ -1162,12 +1244,13 @@ async def create_paystack_subaccount(restaurant_id: str) -> dict:
     if not bank_code:
         raise ValueError("Could not resolve Paystack bank code for restaurant")
 
+    # Commission is optional and may not exist yet; never put it in the hot select.
+    commission = await get_restaurant_commission_percentage(restaurant_id)
     payload = {
         "business_name": restaurant_data["name"],
         "settlement_bank": bank_code,
         "account_number": restaurant_data["account_number"],
-        # Commission is a per-restaurant, optional setting (default 0).
-        "percentage_charge": float(Decimal(str(restaurant_data.get("commission_percentage") or 0)))
+        "percentage_charge": float(commission)
     }
 
     client = http_clients.get_paystack_client()
@@ -3060,7 +3143,7 @@ async def payment_paystack(callback_query: types.CallbackQuery, state: FSMContex
     restaurant_id = data.get("restaurant_id")
     total_price = data.get("total_price", 0)
     restaurant = supabase.table("restaurants")\
-        .select("paystack_enabled, paystack_subaccount_code, commission_percentage")\
+        .select("paystack_enabled, paystack_subaccount_code")\
         .eq("id", restaurant_id)\
         .execute()
 
@@ -3086,19 +3169,13 @@ async def payment_paystack(callback_query: types.CallbackQuery, state: FSMContex
         )
 
         email = await get_paystack_email_for_user(callback_query.from_user.id)
-        charge = compute_paystack_charge(total_price, "card", restaurant_data.get("commission_percentage"))
+        commission = await get_restaurant_commission_percentage(restaurant_id)
+        charge = compute_paystack_charge(total_price, "card", commission)
         # Persist first: the amount sent to Paystack is asserted against this row.
-        supabase.table("payments").insert({
-            "order_id": order_id,
-            "restaurant_id": restaurant_id,
-            **payment_amount_fields(charge),
-            "provider": "Paystack",
-            "status": "pending",
-            "provider_reference": order_id,
-            "paystack_reference": order_id,
-            "paystack_subaccount_code": restaurant_data["paystack_subaccount_code"],
-            "channel": "card",
-        }).execute()
+        current_row, legacy_row = payment_insert_rows(
+            charge, order_id, restaurant_id, restaurant_data["paystack_subaccount_code"], "card"
+        )
+        insert_payment_with_schema_fallback(supabase, current_row, legacy_row)
         payment_url = await create_paystack_payment_link(
             order_id,
             charge,
@@ -3141,7 +3218,7 @@ async def payment_instant_transfer(callback_query: types.CallbackQuery, state: F
     data = await state.get_data()
     restaurant_id = data.get("restaurant_id")
     result = supabase.table("restaurants").select(
-        "id, paystack_enabled, paystack_subaccount_code, commission_percentage"
+        "id, paystack_enabled, paystack_subaccount_code"
     ).eq("id", restaurant_id).execute()
     restaurant = result.data[0] if result.data else None
     if not restaurant or not restaurant.get("paystack_enabled") or not restaurant.get("paystack_subaccount_code"):
@@ -3162,16 +3239,15 @@ async def payment_instant_transfer(callback_query: types.CallbackQuery, state: F
         await callback_query.answer()
         return
     amount = Decimal(str(order.get("total_amount") or data.get("total_price") or 0))
-    charge = compute_paystack_charge(amount, "transfer", restaurant.get("commission_percentage"))
+    commission = await get_restaurant_commission_percentage(restaurant_id)
+    charge = compute_paystack_charge(amount, "transfer", commission)
     reference = order_id
     try:
         # Persist the amount before the Charge call so the assertion can compare.
-        supabase.table("payments").insert({
-            "order_id": order_id, "restaurant_id": restaurant_id, **payment_amount_fields(charge),
-            "provider": "Paystack", "status": "pending", "provider_reference": order_id,
-            "paystack_reference": order_id, "paystack_subaccount_code": restaurant["paystack_subaccount_code"],
-            "channel": "transfer",
-        }).execute()
+        current_row, legacy_row = payment_insert_rows(
+            charge, order_id, restaurant_id, restaurant["paystack_subaccount_code"], "transfer"
+        )
+        insert_payment_with_schema_fallback(supabase, current_row, legacy_row)
     except Exception:
         logging.exception("Instant transfer setup failed stage=persist_payment_failed channel=telegram restaurant_id=%s order_id=%s paystack_reference=%s", restaurant_id, order_id, reference)
         await cancel_pending_order(bot, order_id, telegram_user_id=callback_query.from_user.id, allow_unconfirmed_online=True)
@@ -3235,51 +3311,144 @@ async def payment_instant_transfer(callback_query: types.CallbackQuery, state: F
         await callback_query.answer()
 
 
-@dp.callback_query(F.data.startswith("pcheck_"))
-async def check_instant_transfer(callback_query: types.CallbackQuery):
-    reference = (callback_query.data or "")[7:]
-    # Resolve the order first; authorize_callback compares its owner with the
-    # caller, so the identity check has one home and cannot be bypassed by a
-    # caller-supplied tenant.
-    owned_order = supabase.table("orders").select(
-        "id, restaurant_id, telegram_user_id"
-    ).eq("id", reference).eq("order_channel", "telegram").execute()
-    owned = owned_order.data[0] if owned_order.data else None
-    if not owned:
-        await callback_query.answer("We couldn't find this transfer.", show_alert=True)
-        return
-    if not await authorize_callback(callback_query, owned, "customer"):
-        return
-    payment = supabase.table("payments").select("order_id, restaurant_id, status, account_name, account_number, bank_name, amount, expires_at").eq(
-        "paystack_reference", reference
-    ).eq("restaurant_id", owned["restaurant_id"]
-    ).execute()
-    row = payment.data[0] if payment.data else None
-    if not row:
-        await callback_query.answer("We couldn't find this transfer.", show_alert=True)
-        return
-    if row.get("status") == "pending":
-        from main import confirm_paystack_payment
-        await confirm_paystack_payment(reference, "telegram_status")
-        payment = supabase.table("payments").select("order_id, restaurant_id, status, account_name, account_number, bank_name, amount, expires_at").eq("paystack_reference", reference).eq("restaurant_id", row["restaurant_id"]).execute()
-        row = payment.data[0] if payment.data else row
-    status = row.get("status")
-    final = status in {"confirmed", "rejected", "expired", "cancelled"}
-    if final:
-        try:
-            await callback_query.message.edit_reply_markup(reply_markup=None)
-        except TelegramBadRequest as exc:
-            if "message is not modified" not in str(exc).lower():
-                logging.info("Could not remove transfer button order_id=%s: %s", row.get("order_id"), exc)
-    current_order = supabase.table("orders").select(
-        "id, restaurant_id, order_status, order_type, dispatch_sent_at, payment_method, payment_status"
-    ).eq("id", row["order_id"]).eq("restaurant_id", row["restaurant_id"]).eq(
-        "telegram_user_id", callback_query.from_user.id
-    ).eq("order_channel", "telegram").execute()
-    answer = build_order_status_text(
-        current_order.data[0] if current_order.data else {}, row, "telegram"
+# One Check payment verification can take up to 12 seconds (Paystack lookup
+# plus database reads). Repeat taps for the same payment are ignored instead of
+# starting a second verification. This is the single handler used by the shared
+# bot and every dedicated delivery bot; both webhook routes feed the same dp.
+_PAYMENT_CHECK_IN_PROGRESS: set[str] = set()
+_PAYMENT_CHECK_TIMEOUT = 12
+_PAYMENT_CHECK_ERROR = (
+    "We could not check your payment right now. Try again in a minute or send /status."
+)
+
+
+async def _answer_payment_check(callback_query, text: str, *, show_alert: bool = False):
+    """Answer a Check payment callback; stale/duplicate queries are harmless."""
+    try:
+        await callback_query.answer(text, show_alert=show_alert)
+    except TelegramBadRequest as exc:
+        detail = str(exc).lower()
+        if "query is too old" not in detail and "query id is invalid" not in detail:
+            logging.warning("Check payment answer failed: %s", exc)
+    except Exception:
+        logging.warning("Check payment answer failed", exc_info=True)
+
+
+async def _remove_check_payment_button(callback_query, tg_bot, status_text: str) -> bool:
+    """Show the final status in place and drop the Check payment button.
+
+    Goes through the shared tolerant edit helper so an already-removed button
+    or a transient Telegram failure never leaves a dead control behind.
+    """
+    message = getattr(callback_query, "message", None)
+    chat_id = getattr(getattr(message, "chat", None), "id", None)
+    message_id = getattr(message, "message_id", None)
+    if tg_bot is None or chat_id is None or message_id is None:
+        return False
+    is_photo = bool(getattr(message, "photo", None))
+    base = getattr(message, "caption", None) if is_photo else getattr(message, "text", None)
+    text = f"{base}\n\n{status_text}" if base else status_text
+    return await _edit_message_with_retry(
+        tg_bot, chat_id, message_id, text=text, reply_markup=None, is_photo=is_photo
     )
-    await callback_query.answer(answer, show_alert=True)
+
+
+async def _report_check_payment_failure(callback_query, order_id: str):
+    """Always leave a visible result when a Check payment verification fails."""
+    message = getattr(callback_query, "message", None)
+    if message is not None:
+        try:
+            await message.answer(_PAYMENT_CHECK_ERROR)
+            return
+        except Exception:
+            logging.warning("Check payment failure reply failed order_id=%s", order_id, exc_info=True)
+    await _answer_payment_check(callback_query, _PAYMENT_CHECK_ERROR, show_alert=True)
+
+
+@dp.callback_query(F.data.startswith("pcheck_"))
+async def check_instant_transfer(
+    callback_query: types.CallbackQuery,
+    bot: Bot | None = None,
+    delivery_restaurant_id: str | None = None,
+):
+    # Stop the spinner before doing any I/O, then guard against repeat taps.
+    await _answer_payment_check(callback_query, "Checking payment...")
+    reference = (callback_query.data or "")[7:]
+    if reference in _PAYMENT_CHECK_IN_PROGRESS:
+        await _answer_payment_check(callback_query, "Still checking...")
+        return
+    _PAYMENT_CHECK_IN_PROGRESS.add(reference)
+    tg_bot = bot or getattr(callback_query, "bot", None) or globals()["bot"]
+
+    async def _run_check():
+        # Supabase's client is synchronous: keep every read on this path off
+        # the event loop so other customers' updates are not blocked.
+        owned_query = supabase.table("orders").select(
+            "id, restaurant_id, telegram_user_id"
+        ).eq("id", reference).eq("order_channel", "telegram")
+        if delivery_restaurant_id:
+            owned_query = owned_query.eq("restaurant_id", delivery_restaurant_id)
+        owned_result = await asyncio.to_thread(lambda: owned_query.execute())
+        owned = owned_result.data[0] if owned_result.data else None
+        if not owned:
+            return "not_found", None, None, False
+        # authorize_callback compares the order owner with the caller, so the
+        # identity check has one home and cannot be bypassed by a caller-supplied
+        # tenant. For the customer role it performs no database work.
+        if not await authorize_callback(callback_query, owned, "customer"):
+            return "denied", None, None, False
+
+        def payment_query(restaurant_id):
+            return supabase.table("payments").select(
+                "order_id, restaurant_id, status, account_name, account_number, "
+                "bank_name, amount, expires_at"
+            ).eq("paystack_reference", reference).eq("restaurant_id", restaurant_id)
+
+        payment_result = await asyncio.to_thread(
+            lambda: payment_query(owned["restaurant_id"]).execute()
+        )
+        row = payment_result.data[0] if payment_result.data else None
+        if not row:
+            return "not_found", None, None, False
+        if row.get("status") == "pending":
+            from main import confirm_paystack_payment
+            await confirm_paystack_payment(reference, "telegram_status")
+            refreshed = await asyncio.to_thread(
+                lambda: payment_query(row["restaurant_id"]).execute()
+            )
+            row = refreshed.data[0] if refreshed.data else row
+        final = row.get("status") in {"confirmed", "rejected", "expired", "cancelled"}
+        current_result = await asyncio.to_thread(lambda: supabase.table("orders").select(
+            "id, restaurant_id, order_status, order_type, dispatch_sent_at, payment_method, payment_status"
+        ).eq("id", row["order_id"]).eq("restaurant_id", row["restaurant_id"]).eq(
+            "telegram_user_id", callback_query.from_user.id
+        ).eq("order_channel", "telegram").execute())
+        current = current_result.data[0] if current_result.data else {}
+        return "ok", current, row, final
+
+    try:
+        try:
+            outcome, current, row, final = await asyncio.wait_for(
+                _run_check(), timeout=_PAYMENT_CHECK_TIMEOUT
+            )
+        except asyncio.TimeoutError:
+            raise TimeoutError(f"check exceeded {_PAYMENT_CHECK_TIMEOUT}s")
+        if outcome == "denied":
+            return
+        if outcome == "not_found":
+            await _answer_payment_check(
+                callback_query, "We couldn't find this transfer.", show_alert=True
+            )
+            return
+        answer = build_order_status_text(current, row, "telegram")
+        if final:
+            await _remove_check_payment_button(callback_query, tg_bot, answer)
+        await _answer_payment_check(callback_query, answer, show_alert=True)
+    except Exception as exc:
+        logging.warning("Check payment failed order_id=%s error=%s", reference, type(exc).__name__)
+        await _report_check_payment_failure(callback_query, reference)
+    finally:
+        _PAYMENT_CHECK_IN_PROGRESS.discard(reference)
 
 
 @dp.callback_query(F.data.startswith("psaccept_"))
@@ -3356,6 +3525,140 @@ async def refund_late_paystack_payment(callback_query: types.CallbackQuery):
         await callback_query.answer("Refund initiated.")
     else:
         await callback_query.answer("Refund was already handled or could not be started.", show_alert=True)
+
+
+async def _remove_alert_buttons(callback_query):
+    """Strip a staff alert's buttons; a stale or already-edited alert is fine."""
+    try:
+        await callback_query.message.edit_reply_markup(reply_markup=None)
+    except TelegramBadRequest as exc:
+        if not _is_message_not_modified(exc):
+            logging.warning("Staff alert button removal failed", exc_info=True)
+    except Exception:
+        logging.warning("Staff alert button removal failed", exc_info=True)
+
+
+@dp.callback_query(F.data.startswith("pslaterefund_"))
+async def refund_late_payment_alert(callback_query: types.CallbackQuery):
+    """Manager refunds a charge that arrived after its order expired."""
+    reference = (callback_query.data or "")[13:]
+    context = await _callback_payment_context(reference)
+    if not await authorize_callback(callback_query, context, "manager"):
+        return
+    await _remove_alert_buttons(callback_query)
+    payment = supabase.table("payments").select(
+        "charged_amount, amount, restaurant_id"
+    ).eq("paystack_reference", reference).eq("status", "late_payment").limit(1).execute()
+    row = payment.data[0] if payment.data else {}
+    amount = Decimal(str(row.get("charged_amount") or row.get("amount") or 0))
+    notice = (
+        f"Your payment arrived after your order expired. A refund of ₦{amount:,.0f} "
+        "has been initiated. It can take a few business days."
+    )
+    from main import refund_paystack_payment
+    result = await refund_paystack_payment(
+        reference, amount=amount, customer_message=notice, expected_status="late_payment"
+    )
+    if result.get("status") == "ok":
+        await callback_query.answer("Refund initiated.")
+    elif result.get("status") == "failed":
+        await callback_query.answer(
+            "Refund could not be started. Please refund this transaction from the Paystack dashboard.",
+            show_alert=True,
+        )
+    else:
+        await callback_query.answer("This alert was already handled.", show_alert=True)
+
+
+@dp.callback_query(F.data.startswith("pslatedismiss_"))
+async def dismiss_late_payment_alert(callback_query: types.CallbackQuery):
+    """Manager dismisses a late-payment alert without moving any money."""
+    reference = (callback_query.data or "")[14:]
+    context = await _callback_payment_context(reference)
+    if not await authorize_callback(callback_query, context, "manager"):
+        return
+    await _remove_alert_buttons(callback_query)
+    claimed = supabase.table("payments").update(
+        {"status": "reviewed"}
+    ).eq("paystack_reference", reference).eq("status", "late_payment").select("order_id").execute()
+    if claimed.data:
+        await callback_query.answer("Marked reviewed.")
+    else:
+        await callback_query.answer("This alert was already handled.", show_alert=True)
+
+
+@dp.callback_query(F.data.startswith("psfulfil_"))
+async def fulfil_stock_conflict(callback_query: types.CallbackQuery):
+    """Kitchen accepts a stock-conflicted order once and releases it normally."""
+    reference = (callback_query.data or "")[9:]
+    context = await _callback_payment_context(reference)
+    if not await authorize_callback(callback_query, context, "kitchen"):
+        return
+    await _remove_alert_buttons(callback_query)
+    claimed = supabase.table("payments").update({
+        "status": "confirmed", "refund_reference": None,
+    }).eq("paystack_reference", reference).eq("status", "needs_review").eq(
+        "refund_reference", "stock_conflict"
+    ).select("order_id").execute()
+    if not claimed.data:
+        await answer_callback_quietly(callback_query, "This conflict was already handled.", show_alert=True)
+        return
+    from main import run_post_confirmation_flow
+    await run_post_confirmation_flow(claimed.data[0]["order_id"])
+    await answer_callback_quietly(callback_query, "Order sent to the kitchen.")
+
+
+@dp.callback_query(F.data.startswith("psfullrefund_"))
+async def full_refund_stock_conflict(callback_query: types.CallbackQuery):
+    """Manager refunds a stock-conflicted order and cancels it once."""
+    reference = (callback_query.data or "")[13:]
+    context = await _callback_payment_context(reference)
+    if not await authorize_callback(callback_query, context, "manager"):
+        return
+    await _remove_alert_buttons(callback_query)
+    payment = supabase.table("payments").select(
+        "charged_amount, amount, order_id, restaurant_id"
+    ).eq("paystack_reference", reference).eq("status", "needs_review").eq(
+        "refund_reference", "stock_conflict"
+    ).limit(1).execute()
+    row = payment.data[0] if payment.data else None
+    if not row:
+        await answer_callback_quietly(callback_query, "This conflict was already handled.", show_alert=True)
+        return
+    order_result = supabase.table("orders").select(
+        "id, restaurant_id, telegram_user_id, customer_contact, order_channel, customer_name"
+    ).eq("id", row.get("order_id")).eq("restaurant_id", row.get("restaurant_id")).limit(1).execute()
+    order_data = order_result.data[0] if order_result.data else {}
+    amount = Decimal(str(row.get("charged_amount") or row.get("amount") or 0))
+    notice = (
+        f"An item in your order ran out. A refund of ₦{amount:,.0f} has been initiated. "
+        f"It can take a few business days. "
+        f"{transfer_customer_wording(order_data.get('order_channel') or 'telegram', 'restart')}"
+    )
+    from main import get_bot_for_order, refund_paystack_payment
+    result = await refund_paystack_payment(
+        reference, amount=amount, customer_message=notice,
+        expected_status="needs_review", expected_marker="stock_conflict",
+    )
+    if result.get("status") != "ok":
+        await answer_callback_quietly(
+            callback_query,
+            "Refund could not be started. Please refund from the Paystack dashboard.",
+            show_alert=True,
+        )
+        return
+    target_bot = await get_bot_for_order(order_data)
+    if order_data.get("telegram_user_id"):
+        await cancel_pending_order(
+            target_bot, row["order_id"], telegram_user_id=order_data["telegram_user_id"],
+            restaurant_id=row.get("restaurant_id"), allow_confirmed_online=True,
+        )
+    else:
+        await cancel_pending_order(
+            target_bot, row["order_id"], customer_contact=order_data.get("customer_contact"),
+            restaurant_id=row.get("restaurant_id"), allow_confirmed_online=True,
+        )
+    await answer_callback_quietly(callback_query, "Order cancelled and refund initiated.")
 
 
 @dp.callback_query(F.data == "pay_bank")

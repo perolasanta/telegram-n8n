@@ -147,12 +147,85 @@ The base tables predate the migration folder. The following is the application-l
 
 | Role | Callbacks | Allowed when |
 |---|---|---|
-| `kitchen` | `preparing_`, `ready_`, `dispatch_`, `confirm_pay_`, `reject_pay_`, `orderpick_` (plus any similar order-status action) | `callback.message.chat.id == restaurants.kitchen_chat_id` or `callback.from_user.id == restaurants.manager_telegram_id` |
-| `manager` | `psaccept_`, `psmrefund_`, `psrefund_` (money/refund actions) | `callback.from_user.id == restaurants.manager_telegram_id`; for a manager-less restaurant, the kitchen chat is allowed instead and a WARNING is logged |
+| `kitchen` | `preparing_`, `ready_`, `dispatch_`, `confirm_pay_`, `reject_pay_`, `orderpick_`, `psfulfil_` (plus any similar order-status action) | `callback.message.chat.id == restaurants.kitchen_chat_id` or `callback.from_user.id == restaurants.manager_telegram_id` |
+| `manager` | `psaccept_`, `psmrefund_`, `psrefund_`, `pslaterefund_`, `pslatedismiss_`, `psfullrefund_` (money/refund/review actions) | `callback.from_user.id == restaurants.manager_telegram_id`; for a manager-less restaurant, the kitchen chat is allowed instead and a WARNING is logged |
 | `rider` | `delivered_` | `callback.message.chat.id == restaurants.dispatch_group_id` |
 | `customer` | `pcheck_`, `tcx_`, `tcy_`, `reorder_` (order-tied cart/payment/cancellation callbacks) | `callback.from_user.id == orders.telegram_user_id` |
 
-Callbacks without an order or payment reference are deliberately untouched: customer browsing/cart/payment-choice callbacks (`order_type_*`, `address_*`, `main_menu`, `cat_`, `item_`, `qty_`, `custom_`, `view_cart`, `clear_cart`, `confirm_order`, `zone_`, `mod_*`, `modqty_*`, `tcn`, `pay_*`) and staff menu controls (`rsi_`, `kmc_`, `kmt_`, `kmb_`, `kmadm_`, `toggle_mod_opt:`, `noop`). The `late-payment Refund/Dismiss` and stock-conflict `Fulfil anyway`/`Full refund` buttons described in the security brief are not present in this checkout; if added, money actions belong to `manager` and fulfilment actions to `kitchen`.
+Callbacks without an order or payment reference are deliberately untouched: customer browsing/cart/payment-choice callbacks (`order_type_*`, `address_*`, `main_menu`, `cat_`, `item_`, `qty_`, `custom_`, `view_cart`, `clear_cart`, `confirm_order`, `zone_`, `mod_*`, `modqty_*`, `tcn`, `pay_*`) and staff menu controls (`rsi_`, `kmc_`, `kmt_`, `kmb_`, `kmadm_`, `toggle_mod_opt:`, `noop`). The earlier generic `psrefund_` handler remains manager-authorized; see the Late payment and Stock conflict sections below for the newer single-use alerts. WhatsApp bank-transfer proof conflicts are still notification-only (`send_stock_conflict_to_kitchen()` posts the proof and shortages to the kitchen and tells the customer to keep the receipt, without creating an order); the decision buttons described below apply to confirmed Paystack orders.
+
+### Check payment (Telegram, shared and delivery bots)
+
+`check_instant_transfer()` in `bot.py` is the single `pcheck_` handler. Both
+`POST /webhook` and `POST /webhook/delivery/{restaurant_id}` feed the same
+`dp`, so every delivery bot uses this one function. It answers the callback
+with "Checking payment..." as its first await, so the Telegram spinner stops
+immediately; a stale "query is too old" error is ignored. Repeat taps for the
+same payment are ignored with "Still checking..." while an in-memory
+`_PAYMENT_CHECK_IN_PROGRESS` set (keyed by the Paystack reference) holds the
+check; the entry is always removed in a `finally` block. Verification and all
+Supabase reads on this path run inside a 12-second `asyncio.wait_for`, with the
+synchronous Supabase reads moved into `asyncio.to_thread` so they do not block
+other updates. The handler is wrapped so every path ends visibly: on timeout
+or any exception it replies "We could not check your payment right now. Try
+again in a minute or send /status." and logs a WARNING containing the order id
+and exception type only (no secrets). The successful answer uses the shared
+`build_order_status_text()`; a final status (`confirmed`, `rejected`, `expired`,
+`cancelled`) also edits the original message through `_edit_message_with_retry`
+to append that status and remove the Check payment button. Tenant scoping is
+preserved: delivery-bot lookups add `restaurant_id` when available and all
+later reads are scoped by the order's `restaurant_id`.
+`tests/test_check_payment_callback.py` covers acknowledgement order, timeout,
+exceptions, repeat taps, button removal and shared/delivery registration.
+
+### Late payments (charge.success after expiry or cancellation)
+
+`_claim_late_payment_and_alert()` in `main.py` runs inside
+`confirm_paystack_payment()` after amount verification. When the stored payment
+status is `expired` or the order is already `cancelled`, an atomic
+`update ... where status = <current>` with a selected row claims the case once
+and moves the payment to the review status `late_payment`; repeat webhooks and
+repeat taps find no row to claim and produce no second alert or kitchen order.
+One alert goes to `manager_telegram_id`, or the kitchen group when no manager is
+configured, through `get_bot_for_order()`. It carries the short order id,
+amount, method, channel and `_alert_customer_text()` output (WhatsApp contacts
+stay plain text; Telegram uses a `tg://user?id` link, never as a phone number),
+plus single-use **Refund** (`pslaterefund_`) and **Dismiss** (`pslatedismiss_`)
+buttons; the buttons are stripped on any tap. Refund is `manager`-authorized and
+hands its claim directly to `refund_paystack_payment(expected_status="late_payment")`
+with the customer text "Your payment arrived after your order expired. A refund
+of ₦X has been initiated. It can take a few business days." — it never claims
+the money has arrived. A provider failure releases the claim and tells the
+manager to refund from the Paystack dashboard. Dismiss is `manager`-authorized,
+sets status `reviewed` only and sends no messages.
+
+### Stock conflicts on confirmed Paystack orders
+
+After the payment is confirmed, `_find_stock_conflicts()` reads the tenant's
+`order_items` with their current `menu_items` availability; a tracked item that
+is unavailable or short, or a failed inventory deduction, triggers
+`_claim_stock_conflict()` (atomic `confirmed -> needs_review` claim with
+`refund_reference = "stock_conflict"`). The payment stays confirmed at the
+order level, but the normal kitchen order, receipt and customer confirmation are
+skipped. The kitchen group receives one **Stock conflict** alert with the
+shortages, order summary and single-use **Fulfil anyway** (`psfulfil_`,
+`kitchen` role) and **Full refund** (`psfullrefund_`, `manager` role) buttons;
+the customer gets one "An item in your order just ran out. The restaurant is
+reviewing and will contact you shortly." notice via `notify_order_customer()`
+on the originating bot. Fulfil anyway claims once and calls
+`run_post_confirmation_flow()` exactly once (kitchen, channel-correct customer
+notification, receipt, board refresh) without re-running inventory deduction.
+Full refund claims once through the shared refund helper with
+`expected_status="needs_review"` and `expected_marker="stock_conflict"`, then
+cancels the order with `cancel_pending_order(..., allow_confirmed_online=True)`
+— which restores inventory only when `orders.inventory_deducted` is true — and
+sends channel-correct "item ran out / refund initiated / few business days"
+wording. The normal path uses the same `run_post_confirmation_flow()`.
+`tests/test_payment_alerts.py` covers both flows, duplicate webhooks, single-use
+buttons, role denials, the refund-failure release and originating-bot routing.
+No CHECK constraint on `payments.status` appears in `migrations/`; the review
+status values used (`late_payment`, `reviewed`, `needs_review`) are therefore
+handled in application code with no schema change.
 
 ## WhatsApp functionality (implemented)
 
@@ -262,7 +335,14 @@ The old standalone `boted.py` and helper scripts mention `BOT_TOKEN` and `KITCHE
 - `tg_escape()` in `bot.py` is the single `html.escape` wrapper for user-supplied data interpolated into Telegram HTML messages: customer names/contacts, delivery addresses, notes and instructions, item and modifier names, category and restaurant names, zone names and bank details. Formatting tags are written by the caller; button labels remain plain text.
 - `prune_whatsapp_processed_messages()` runs daily at 03:30 WAT. It selects 1,000 rows at a time where `processed_at` (the timestamp column from migration 011) is older than 30 days, deletes them in chunks of 100 to stay within PostgREST URL limits, caps a run at 20,000 rows, and logs the number removed.
 - Migration 018 (`018_Add_Performance_Indexes.sql`) is additive and idempotent: only non-unique `CREATE INDEX IF NOT EXISTS` statements for the hot lookup predicates in the audit. It adds no data changes and does not use `CONCURRENTLY`.
-- Migration 019 (`019_Add_Paystack_Charge_Split.sql`) is additive and idempotent: adds `charged_amount`, `order_total`, `fee` and `commission` to `payments`, and `commission_percentage numeric DEFAULT 0` to `restaurants`, with `ADD COLUMN IF NOT EXISTS` and no data changes. It must be applied before deploying the fee pass-through, because checkout now selects `restaurants.commission_percentage` and writes the new payment columns.
+- Migration 019 (`019_Add_Paystack_Charge_Split.sql`) is additive and idempotent: adds `charged_amount`, `order_total`, `fee` and `commission` to `payments`, and `commission_percentage numeric DEFAULT 0` to `restaurants`, with `ADD COLUMN IF NOT EXISTS` and no data changes. It is required for full fee/commission reporting, but checkout no longer puts `commission_percentage` in any hot multi-column select; see Schema tolerance below.
+
+## Schema tolerance (a deploy may precede its migration)
+
+- `get_restaurant_commission_percentage(restaurant_id)` in `bot.py` is the only reader of `restaurants.commission_percentage`. It selects that one column, returns `Decimal(0)` on any error, and logs one WARNING per process lifetime ("commission_percentage column unavailable, defaulting to 0"). The column was removed from the WhatsApp restaurant lookup in `handle_whatsapp_webhook()`, from `create_paystack_subaccount()`, and from the Telegram `pay_paystack` / `pay_transfer` handlers. `whatsapp.py` imports the same helper for its card and transfer starts. Charge computation is unchanged: all callers pass the Decimal result to the shared `compute_paystack_charge()`.
+- New `payments` columns written at charge time go through `insert_payment_with_schema_fallback()` in `paystack_transfer.py`. A missing-column failure (error code `42703` or a message containing "does not exist") retries once with `legacy_payment_amount_fields()` (just `amount`), logging one WARNING per process. `payment_insert_rows()` builds both variants from the same order id, tenant, references, subaccount and charged amount, so orders and amounts stay correct in the fallback; `_stored_charged_amount_kobo()` likewise falls back to `amount` only (and drops the `channel` filter if needed) so the amount assertion still holds. All other errors are re-raised for the existing call-site handling.
+- `RECENT_MIGRATION_COLUMNS` in `bot.py` lists every column added by migrations 016 (`last_daily_report_cutoff`), 017 (Paystack transfer fields), and 019 (fee/commission split), paired with its migration file. `check_recent_migration_columns()` probes each with a single-column `limit(1)` select, caps the full scan at five seconds, never raises, and logs one WARNING naming all missing columns and the migration that adds each. `main.on_startup()` runs it with `asyncio.create_task()`, so it never delays startup.
+- `tests/test_schema_fallback.py` covers the zero/default warning, the WhatsApp select string, the legacy payment insert retry, unrelated-error re-raise, and the startup probe. `tests/test_check_payment_callback.py` covers the shared Check payment handler.
 
 WhatsApp restaurant credentials are stored per tenant in `restaurants`: `whatsapp_phone_number_id`, `whatsapp_business_account_id`, and `whatsapp_access_token`.
 

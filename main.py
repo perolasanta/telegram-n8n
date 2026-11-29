@@ -17,6 +17,8 @@ from bot import (
     tg_escape,
     is_subscription_active,
     cancel_pending_order,
+    check_recent_migration_columns,
+    refresh_kitchen_order_board,
 )
 from aiogram import Bot
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
@@ -687,6 +689,179 @@ def _optional_kobo(value) -> int | None:
         return None
 
 
+def _alert_customer_text(order_data: dict) -> str:
+    """One safe staff-alert representation of a customer, per channel."""
+    if order_data.get("order_channel") == "whatsapp":
+        return tg_escape(str(order_data.get("customer_contact") or "unknown"))
+    name = order_data.get("customer_name") or "Customer"
+    telegram_id = order_data.get("telegram_user_id")
+    if telegram_id:
+        return f'<a href="tg://user?id={telegram_id}">{tg_escape(name)}</a>'
+    return tg_escape(name)
+
+
+async def _claim_late_payment_and_alert(reference: str, payment: dict) -> bool:
+    """Claim a late charge.success once and alert the manager/kitchen group."""
+    status = payment.get("status")
+    if status in {"late_payment", "reviewed", "refund_pending", "refunded"}:
+        # Already handled: keep repeat webhooks out of the normal confirm path.
+        return True
+    order_id = reference
+    order_check = supabase.table("orders").select("order_status").eq("id", order_id).execute()
+    order_status = (order_check.data or [{}])[0].get("order_status")
+    if status != "expired" and order_status != "cancelled":
+        return False
+    claim = supabase.table("payments").update({
+        "status": "late_payment", "refund_reference": "late_payment",
+    }).eq("paystack_reference", reference)
+    if payment.get("restaurant_id"):
+        claim = claim.eq("restaurant_id", payment["restaurant_id"])
+    claimed = claim.eq("status", status).select("order_id").execute()
+    if not claimed.data:
+        return False
+
+    order_result = supabase.table("orders").select(
+        "id, telegram_user_id, customer_name, customer_contact, order_channel, restaurant_id, "
+        "total_amount, payment_method, restaurants(kitchen_chat_id, manager_telegram_id, "
+        "whatsapp_phone_number_id, whatsapp_access_token)"
+    ).eq("id", order_id).execute()
+    order_data = order_result.data[0] if order_result.data else {}
+    restaurant = order_data.get("restaurants") or {}
+    target = restaurant.get("manager_telegram_id") or restaurant.get("kitchen_chat_id")
+    if target:
+        target_bot = await get_bot_for_order(order_data)
+        amount = Decimal(str(
+            payment.get("charged_amount") or payment.get("amount") or order_data.get("total_amount") or 0
+        ))
+        method = "Instant transfer" if payment.get("channel") == "transfer" else "Card"
+        short_id = str(order_id).replace("-", "")[:4].upper()
+        alert = (
+            f"⏰ <b>Late payment — #{short_id}</b>\n"
+            f"Amount: ₦{amount:,.2f}\n"
+            f"Method: {tg_escape(method)} | Channel: {tg_escape(order_data.get('order_channel') or 'unknown').title()}\n"
+            f"Order: {tg_escape(order_status or 'cancelled')}\n"
+            f"Customer: {_alert_customer_text(order_data)}\n"
+            f"Reference: <code>{tg_escape(reference)}</code>"
+        )
+        keyboard = InlineKeyboardMarkup(inline_keyboard=[[
+            InlineKeyboardButton(text="Refund", callback_data=f"pslaterefund_{reference}"),
+            InlineKeyboardButton(text="Dismiss", callback_data=f"pslatedismiss_{reference}"),
+        ]])
+        try:
+            await target_bot.send_message(int(target), alert, reply_markup=keyboard)
+        except Exception:
+            logger.exception("Late payment alert failed order_id=%s", order_id)
+    return True
+
+
+async def _find_stock_conflicts(order_id: str, restaurant_id: str | None) -> list[dict]:
+    """Items that cannot be fulfilled from current stock, tenant-scoped."""
+    query = supabase.table("order_items").select(
+        "menu_item_id, quantity, menu_items(name, inventory_count, track_inventory, is_available)"
+    ).eq("order_id", order_id)
+    if restaurant_id:
+        query = query.eq("restaurant_id", restaurant_id)
+    rows = query.execute().data or []
+    shortages = []
+    for row in rows:
+        item = row.get("menu_items") or {}
+        if isinstance(item, list):
+            item = item[0] if item else {}
+        if not isinstance(item, dict):
+            continue
+        requested = int(row.get("quantity") or 0)
+        available = int(item.get("inventory_count") or 0)
+        tracked = bool(item.get("track_inventory"))
+        if item.get("is_available") is False or (tracked and requested > available):
+            shortages.append({
+                "name": item.get("name") or "Item",
+                "requested": requested,
+                "available": available,
+            })
+    return shortages
+
+
+async def _claim_stock_conflict(reference: str, restaurant_id: str | None) -> bool:
+    """Atomically claim the confirmed payment for a one-time conflict alert."""
+    claim = supabase.table("payments").update({
+        "status": "needs_review", "refund_reference": "stock_conflict",
+    }).eq("paystack_reference", reference).eq("status", "confirmed")
+    if restaurant_id:
+        claim = claim.eq("restaurant_id", restaurant_id)
+    return bool(claim.select("order_id").execute().data)
+
+
+async def _send_stock_conflict_alert(target_bot, kitchen_chat_id, order_data: dict,
+                                     shortages: list[dict], reference: str,
+                                     deduction_error: Exception | None = None):
+    if not kitchen_chat_id:
+        return
+    lines = [
+        f"• {tg_escape(item.get('name') or 'Item')}: asked {item.get('requested', 0)}, "
+        f"has {item.get('available', 0)}"
+        for item in shortages or []
+    ]
+    if deduction_error:
+        lines.append("• Inventory deduction could not be applied")
+    if not lines:
+        lines.append("• Stock could not be reserved for this order")
+    items = ", ".join(
+        f"{item.get('quantity') or 0} x {(item.get('menu_items') or {}).get('name', 'Item')}"
+        for item in order_data.get("order_items") or []
+    ) or "No item details"
+    short_id = str(order_data.get("id") or reference).replace("-", "")[:4].upper()
+    alert = (
+        f"⚠️ <b>Stock conflict — #{short_id}</b>\n\n"
+        f"Shortages:\n" + "\n".join(lines) + "\n\n"
+        f"Order: {tg_escape(items)}\n"
+        f"Total: ₦{Decimal(str(order_data.get('total_amount') or 0)):,.2f}\n"
+        f"Customer: {_alert_customer_text(order_data)}\n"
+        f"Reference: <code>{tg_escape(reference)}</code>"
+    )
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="Fulfil anyway", callback_data=f"psfulfil_{reference}"),
+        InlineKeyboardButton(text="Full refund", callback_data=f"psfullrefund_{reference}"),
+    ]])
+    try:
+        await target_bot.send_message(int(kitchen_chat_id), alert, reply_markup=keyboard)
+    except Exception:
+        logger.exception("Stock conflict alert failed order_id=%s", order_data.get("id"))
+
+
+async def run_post_confirmation_flow(order_id: str) -> dict:
+    """The single kitchen/notification/receipt/board path for a confirmed order."""
+    order_result = supabase.table("orders").select(
+        "id, restaurant_id, telegram_user_id, customer_name, customer_contact, order_channel, "
+        "total_amount, restaurants(kitchen_chat_id, manager_telegram_id, "
+        "whatsapp_phone_number_id, whatsapp_access_token)"
+    ).eq("id", order_id).execute()
+    order_data = order_result.data[0] if order_result.data else {}
+    restaurant_id = order_data.get("restaurant_id")
+    kitchen_chat_id = (order_data.get("restaurants") or {}).get("kitchen_chat_id")
+    try:
+        target_bot = await get_bot_for_order(order_data)
+    except Exception:
+        target_bot = bot
+    try:
+        await send_order_to_kitchen_from_db(target_bot, order_id)
+    except Exception:
+        logger.exception("Paystack order kitchen notification failed order_id=%s", order_id)
+    try:
+        await notify_order_customer(
+            target_bot, order_data,
+            f"✅ Your payment for order #{str(order_id).replace('-', '')[:4].upper()} has been confirmed. "
+            "Your order has been sent to the kitchen. 🍳",
+        )
+        await send_order_receipt(target_bot, order_data, order_id)
+    except Exception:
+        logger.exception("Paystack order customer notification failed order_id=%s", order_id)
+    try:
+        await refresh_kitchen_order_board(target_bot, restaurant_id)
+    except Exception:
+        logger.exception("Paystack order board refresh failed order_id=%s", order_id)
+    return order_data
+
+
 def _paystack_added_fee_note(data: dict, paid_kobo, flow: str) -> dict | None:
     """Spot Paystack charging roughly one fee above its own requested amount."""
     requested = _optional_kobo(data.get("requested_amount"))
@@ -856,6 +1031,10 @@ async def confirm_paystack_payment(reference: str, source: str, webhook_data: di
                 await target_bot.send_message(target, alert, reply_markup=keyboard)
             await notify_order_customer(target_bot, order_data, "We received an amount different from the expected total. The restaurant will contact you.")
         return {"status": "needs_review"}
+    # A successful charge that arrives after expiry/cancellation is not an order
+    # to release. Claim it once, alert staff, and leave the order untouched.
+    if await _claim_late_payment_and_alert(reference, payment):
+        return {"status": "late_payment"}
     # Idempotency check: see if we've already processed this order's payment before doing any updates or notifications.
     current = supabase.table("orders").select("payment_status").eq("id", order_id).execute()
     if current.data and current.data[0]["payment_status"] == "confirmed":
@@ -873,7 +1052,7 @@ async def confirm_paystack_payment(reference: str, source: str, webhook_data: di
 
     # Load channel and restaurant details for kitchen work and customer notification.
     order_result = supabase.table("orders")\
-        .select("telegram_user_id, customer_contact, order_channel, restaurant_id, restaurants(kitchen_chat_id, whatsapp_phone_number_id, whatsapp_access_token)")\
+        .select("telegram_user_id, customer_name, customer_contact, order_channel, restaurant_id, restaurants(kitchen_chat_id, whatsapp_phone_number_id, whatsapp_access_token)")\
         .eq("id", order_id).execute()
 
     order_data = order_result.data[0] if order_result.data else {}
@@ -886,30 +1065,37 @@ async def confirm_paystack_payment(reference: str, source: str, webhook_data: di
     except Exception:
         target_bot = bot
 
-    # Notify kitchen using the resolved bot
-    try:
-        await send_order_to_kitchen_from_db(target_bot, order_id)
-    except Exception as e:
-        logger.error(f"Failed to send Paystack order to kitchen: {e}", exc_info=True)
-
-    # Deduct inventory and send restock alerts using the resolved bot
+    # Check fulfilment before releasing the order to the kitchen. The payment is
+    # already confirmed; a shortfall only diverts the order to staff review.
+    shortages = await _find_stock_conflicts(order_id, restaurant_id)
+    deduction_error = None
+    low_stock_items = []
     try:
         low_stock_items = await deduct_inventory_for_order(order_id)
+    except Exception as exc:
+        deduction_error = exc
+        logger.exception("Paystack inventory deduction failed order_id=%s", order_id)
+    if shortages or deduction_error:
+        claimed = await _claim_stock_conflict(reference, restaurant_id)
+        if claimed:
+            await _send_stock_conflict_alert(
+                target_bot, kitchen_chat_id, order_data, shortages, reference, deduction_error
+            )
+            try:
+                await notify_order_customer(
+                    target_bot, order_data,
+                    "An item in your order just ran out. The restaurant is reviewing and will contact you shortly.",
+                )
+            except Exception:
+                logger.exception("Stock conflict customer notice failed order_id=%s", order_id)
+        return {"status": "stock_conflict"}
+
+    try:
         await send_restock_alert(target_bot, restaurant_id, kitchen_chat_id, low_stock_items)
     except Exception as e:
-        logger.error(f"Failed inventory deduction/alert for Paystack order {order_id}: {e}", exc_info=True)
+        logger.error(f"Failed inventory alert for Paystack order {order_id}: {e}", exc_info=True)
 
-    # Notify and receipt-deliver through the channel that created the order.
-    try:
-        await notify_order_customer(
-            target_bot,
-            order_data,
-            f"✅ Your payment for order #{order_id.replace('-', '')[:4].upper()} has been confirmed. "
-            "Your order has been sent to the kitchen. 🍳",
-        )
-        await send_order_receipt(target_bot, order_data, order_id)
-    except Exception as e:
-        logger.error(f"Failed to notify/send receipt for Paystack order {order_id}: {e}", exc_info=True)
+    await run_post_confirmation_flow(order_id)
 
     # The owner-only rate check runs outside the customer's confirmation path.
     asyncio.create_task(_check_paystack_fee_drift(
@@ -949,17 +1135,34 @@ async def accept_paystack_mismatch(reference: str) -> dict:
     return {"status": "ok", "order_id": order_id}
 
 
-async def refund_paystack_payment(reference: str, amount=None):
-    """Atomically claim and submit a Paystack refund; safe against double taps."""
+async def refund_paystack_payment(reference: str, amount=None, *,
+                                  customer_message: str | None = None,
+                                  expected_status: str | None = None,
+                                  expected_marker: str | None = None):
+    """Atomically claim and submit a Paystack refund; safe against double taps.
+
+    ``expected_status``/``expected_marker`` let a single-use alert button hand
+    its claim straight to this helper; ``customer_message`` keeps the wording
+    specific to the situation that triggered the refund.
+    """
     payment_result = supabase.table("payments").select(
-        "order_id, restaurant_id, amount, charged_amount, status, paystack_reference, orders(telegram_user_id, customer_contact, order_channel, restaurants(whatsapp_phone_number_id, whatsapp_access_token))"
+        "order_id, restaurant_id, amount, charged_amount, status, paystack_reference, refund_reference, orders(telegram_user_id, customer_contact, order_channel, restaurants(whatsapp_phone_number_id, whatsapp_access_token))"
     ).eq("paystack_reference", reference).execute()
     payment = payment_result.data[0] if payment_result.data else None
     if not payment or payment.get("status") in {"refund_pending", "refunded"}:
         return {"status": "already_handled"}
-    claimed = supabase.table("payments").update({"status": "refund_pending"}).eq(
+    if expected_status and payment.get("status") != expected_status:
+        return {"status": "already_handled"}
+    if expected_marker and payment.get("refund_reference") != expected_marker:
+        return {"status": "already_handled"}
+    claim = supabase.table("payments").update({"status": "refund_pending"}).eq(
         "paystack_reference", reference).eq("restaurant_id", payment.get("restaurant_id")).neq(
-        "status", "refund_pending").neq("status", "refunded").select("order_id").execute()
+        "status", "refund_pending").neq("status", "refunded")
+    if expected_status:
+        claim = claim.eq("status", expected_status)
+    if expected_marker:
+        claim = claim.eq("refund_reference", expected_marker)
+    claimed = claim.select("order_id").execute()
     if not claimed.data:
         logger.warning(
             "Paystack refund failed reference=%s stage=claim_failed http_status=%s message=%s code=%s",
@@ -995,8 +1198,13 @@ async def refund_paystack_payment(reference: str, amount=None):
             raise RuntimeError("Paystack refund request rejected")
         supabase.table("payments").update({"status": "refunded", "refund_reference": refund.get("reference"), "refunded_at": datetime.now(pytz.utc).isoformat()}).eq("paystack_reference", reference).eq("restaurant_id", payment.get("restaurant_id")).execute()
         order = payment.get("orders") or {}
+        notice = customer_message or (
+            f"Your refund of ₦{refund_amount:,.0f} has been initiated. "
+            f"It can take a few business days to reach your account. "
+            f"{transfer_customer_wording(order.get('order_channel'), 'restart')}"
+        )
         try:
-            await notify_order_customer(await get_bot_for_order(order), order, f"Your refund of ₦{refund_amount:,.0f} has been initiated. It can take a few business days to reach your account. {transfer_customer_wording(order.get('order_channel'), 'restart')}")
+            await notify_order_customer(await get_bot_for_order(order), order, notice)
         except Exception:
             logger.exception("Refund customer notification failed reference=%s", reference)
         return {"status": "ok"}
@@ -1160,6 +1368,8 @@ async def on_startup():
         await dbot.set_webhook(f"{FASTAPI_WEBHOOK_URL}/webhook/delivery/{restaurant_id}", **_webhook_secret_kwargs())
         logger.info(f"Delivery bot webhook set for restaurant {restaurant_id}")
     print (f"Webhook set to {FASTAPI_WEBHOOK_URL}/webhook")
+    # Report a schema that lags behind the deployed code without holding startup.
+    asyncio.create_task(check_recent_migration_columns(supabase))
     asyncio.create_task(ping_n8n_periodically())
 
     # SCHEDULE REPORT
