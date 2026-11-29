@@ -196,6 +196,25 @@ query; if all of its saved options are still available, **Same as last time** /
 **Customise** is asked first, with the choices shown in plain text. Otherwise
 the unavailable option names are shown and the customise flow continues.
 
+`modifier_groups`, `modifier_options` and `order_item_modifiers` have no
+`restaurant_id` column (migration 009). Every composite query therefore scopes
+through the parent `menu_items` row: verify `menu_items.id` plus
+`restaurant_id`, then read `modifier_groups` by `menu_item_id` and
+`modifier_options` by `group_id`. Previous-choice lookups filter the parent
+`orders` row by tenant/customer and read the nested order items; they never
+filter the modifier tables. Any database error while loading groups shows
+"Something went wrong loading this item. Please try again or pick another
+item." with an ERROR log containing item id and restaurant id and leaves the
+cart unchanged; a failed same-as-last lookup silently falls back to customising.
+
+Each group prompt now starts with a short bold instruction built from the
+group name and its min/max rules — e.g. *Choose 1 for Protein* or *Choose up to
+3 Sides* — and a "Step N of M" counter when the number of groups is known.
+WhatsApp uses single asterisks in the list body (1024-char body, 24-char row
+titles, 72-char descriptions); Telegram uses HTML `<b>...</b>` with
+`html.escape` on dynamic names and `parse_mode="HTML"` on those composite
+messages only. Callback and reply ids are unchanged.
+
 - WhatsApp states: `configuring_modifiers`, `entering_modifier_qty`,
   `confirming_repeat`, `confirming_extras`, `confirming_unavailable`,
   `confirming_composite`. Reply ids: `repeat_same`, `repeat_custom`,
@@ -214,6 +233,9 @@ the unavailable option names are shown and the customise flow continues.
   `tests/test_composite_fast_flow.py` covers the shortened counts, auto-select,
   extras gating, same-as-last availability, pagination limits, Back/Done/max,
   reply-id validation, summary length, unchanged shape and old Telegram ids.
+  `tests/test_composite_schema_scope.py` uses a strict schema-derived fake client
+  to verify tenant scoping, friendly DB failures, bold instructions, step
+  counters and Meta limits.
 
 ### Late payments (charge.success after expiry or cancellation)
 

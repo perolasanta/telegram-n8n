@@ -229,6 +229,23 @@ def truncate(text, limit: int) -> str:
     return text[:limit - 1].rstrip() + "…"
 
 
+def modifier_instruction_text(group: dict) -> str:
+    """Short instruction using the group name and its min/max rules."""
+    name = str(group.get("name") or "this group")
+    minimum = int(group.get("min_select") or 0)
+    maximum = group.get("max_select")
+    maximum = int(maximum) if maximum is not None else None
+    if maximum == 1 or (group.get("selection_mode") == "single" and minimum <= 1):
+        return f"Choose 1 for {name}" if minimum == 1 else f"Choose up to 1 {name}"
+    if maximum is not None:
+        if minimum:
+            return f"Choose {minimum} to {maximum} for {name}"
+        return f"Choose up to {maximum} {name}"
+    if minimum:
+        return f"Choose {minimum} for {name}"
+    return f"Choose any {name}"
+
+
 def available_modifier_options(group: dict) -> list[dict]:
     return [option for option in (group.get("modifier_options") or []) if option.get("is_available")]
 
@@ -1301,23 +1318,26 @@ async def recalculate_total(state: WhatsAppState, restaurant: dict) -> Decimal:
     cart = data.get("cart") or {}
     refreshed_cart = {}
     subtotal = Decimal("0")
-    option_ids = list(dict.fromkeys(
-        pick.get("option_id")
-        for line in cart.values()
-        for picks in (line.get("modifiers") or {}).values()
-        for pick in picks
-        if pick.get("option_id")
-    ))
+    # Refresh selected options through each line's tenant-scoped parent item.
     fresh_options_by_id = {}
-    if option_ids:
-        options = state.supabase.table("modifier_options").select(
-            "id, name, price_delta, is_available, modifier_groups!inner(menu_item_id, menu_items!inner(restaurant_id))"
-        ).in_("id", option_ids).eq(
-            "modifier_groups.menu_items.restaurant_id", restaurant["id"]
-        ).execute()
-        fresh_options_by_id = {
-            option.get("id"): option for option in options.data or []
-        }
+    for key, line in cart.items():
+        if not (line.get("modifiers") or {}):
+            continue
+        try:
+            groups = await fetch_composite_groups(state, line.get("menu_item_id", key), restaurant)
+        except Exception as exc:
+            logging.error(
+                "Composite group fetch failed item_id=%s restaurant_id=%s error=%s",
+                line.get("menu_item_id", key), restaurant.get("id"), type(exc).__name__,
+            )
+            await send_text(
+                restaurant.get("whatsapp_phone_number_id"), restaurant.get("whatsapp_access_token"),
+                getattr(state, "phone_number", ""), COMPOSITE_LOAD_ERROR,
+            )
+            raise
+        for group in groups:
+            for option in group.get("modifier_options") or []:
+                fresh_options_by_id[option.get("id")] = option
 
     for key, line in cart.items():
         menu_item_id = line.get("menu_item_id", key)
@@ -1464,20 +1484,54 @@ async def find_previous_modifier_selections(state, restaurant, from_number, menu
 
 
 async def fetch_composite_groups(state, menu_item_id, restaurant):
-    result = state.supabase.table("modifier_groups").select(
-        "id, menu_item_id, name, selection_mode, min_select, max_select, allow_quantity, display_order, "
-        "modifier_options(id, name, price_delta, unit_label, is_available, display_order), "
-        "menu_items!inner(restaurant_id)"
-    ).eq("menu_item_id", menu_item_id).eq("is_active", True).eq(
-        "menu_items.restaurant_id", restaurant["id"]
-    ).order("display_order").execute()
-    groups = result.data or []
+    """Groups for one item; modifier_groups/options have no restaurant_id.
+
+    Tenant scope comes from the parent menu_items row; options are read by their
+    own group_id instead of an embedded restaurant filter.
+    """
+    owner = state.supabase.table("menu_items").select("id").eq(
+        "id", menu_item_id
+    ).eq("restaurant_id", restaurant["id"]).execute()
+    if not owner.data:
+        return []
+    groups = state.supabase.table("modifier_groups").select(
+        "id, menu_item_id, name, selection_mode, min_select, max_select, allow_quantity, display_order, is_active"
+    ).eq("menu_item_id", menu_item_id).eq("is_active", True).order("display_order").execute().data or []
+    group_ids = [group.get("id") for group in groups if group.get("id")]
+    options_by_group: dict = {}
+    if group_ids:
+        options = state.supabase.table("modifier_options").select(
+            "id, group_id, name, price_delta, unit_label, is_available, display_order"
+        ).in_("group_id", group_ids).execute().data or []
+        for option in options:
+            options_by_group.setdefault(option.get("group_id"), []).append(option)
     for group in groups:
         group["modifier_options"] = sorted(
-            group.get("modifier_options") or [],
+            options_by_group.get(group.get("id")) or [],
             key=lambda option: option.get("display_order") or 0,
         )
     return groups
+
+
+COMPOSITE_LOAD_ERROR = (
+    "Something went wrong loading this item. Please try again or pick another item."
+)
+
+
+async def safe_fetch_composite_groups(state, menu_item_id, restaurant, from_number):
+    """Fetch groups, showing one short message on a database failure."""
+    try:
+        return await fetch_composite_groups(state, menu_item_id, restaurant)
+    except Exception as exc:
+        logging.error(
+            "Composite group fetch failed item_id=%s restaurant_id=%s error=%s",
+            menu_item_id, restaurant.get("id"), type(exc).__name__,
+        )
+        await send_text(
+            restaurant.get("whatsapp_phone_number_id"), restaurant.get("whatsapp_access_token"),
+            from_number, COMPOSITE_LOAD_ERROR,
+        )
+        return None
 
 
 async def begin_composite_configuration(state, restaurant, from_number):
@@ -1514,7 +1568,6 @@ async def next_composite_unit(state, restaurant, from_number):
         return
 
     active_unit = queue[0]
-    await state.update_data(composite_queue=queue[1:], active_unit=None)
     pending_composites = data.get("pending_composites") or []
     units_total = sum(
         int(item.get("qty") or 0)
@@ -1527,7 +1580,12 @@ async def next_composite_unit(state, restaurant, from_number):
     )
     # Groups and their options are re-fetched before every decision: a required
     # group with no options means this item cannot be ordered right now.
-    groups = await fetch_composite_groups(state, active_unit.get("menu_item_id"), restaurant)
+    groups = await safe_fetch_composite_groups(
+        state, active_unit.get("menu_item_id"), restaurant, from_number
+    )
+    if groups is None:
+        return
+    await state.update_data(composite_queue=queue[1:], active_unit=None)
     active_unit = {
         **active_unit,
         "unit_no": max(1, units_total - remaining_same_units),
@@ -1589,9 +1647,17 @@ async def next_composite_unit(state, restaurant, from_number):
     active_unit["walk_ids"] = walk_ids + optional
     active_unit["required_walk_count"] = len(walk_ids)
 
-    previous, unavailable = await find_previous_modifier_selections(
-        state, restaurant, from_number, active_unit.get("menu_item_id"), groups
-    )
+    try:
+        previous, unavailable = await find_previous_modifier_selections(
+            state, restaurant, from_number, active_unit.get("menu_item_id"), groups
+        )
+    except Exception as exc:
+        # A failed repeat-order lookup is not worth interrupting customising.
+        logging.error(
+            "Composite previous-choice lookup failed item_id=%s restaurant_id=%s error=%s",
+            active_unit.get("menu_item_id"), restaurant.get("id"), type(exc).__name__,
+        )
+        previous, unavailable = None, []
     if previous:
         active_unit["repeat_selections"] = previous
         await state.update_data(active_unit=active_unit, modifier_note=None)
@@ -1619,7 +1685,11 @@ async def render_modifier_group(state, restaurant, from_number):
     """Re-fetch groups and ask only the next group the customer must answer."""
     data = await state.get_data()
     active_unit = data.get("active_unit") or {}
-    groups = await fetch_composite_groups(state, active_unit.get("menu_item_id"), restaurant)
+    groups = await safe_fetch_composite_groups(
+        state, active_unit.get("menu_item_id"), restaurant, from_number
+    )
+    if groups is None:
+        return
     by_id = {group.get("id"): group for group in groups}
     walk_ids = active_unit.get("walk_ids") or [group.get("id") for group in groups]
     index = int(active_unit.get("group_index") or 0)
@@ -1682,12 +1752,13 @@ async def render_modifier_group(state, restaurant, from_number):
     active_unit["option_page"] = page
     active_unit["selections"] = selections
     await state.update_data(active_unit=active_unit)
-    prompt = f"Choose {minimum}" if minimum else "Optional - choose one or more"
     body_lines = [
         f"{truncate(active_unit.get('name', 'Item'), 100)} (unit {active_unit.get('unit_no', 1)} of {active_unit.get('units_total', 1)})",
-        truncate(group.get("name", "Choose an option"), 100),
-        f"{prompt} (from {len(options)} available)",
+        f"*{truncate(modifier_instruction_text(group), 100)}*",
     ]
+    if walk_ids:
+        body_lines.append(f"Step {index + 1} of {len(walk_ids)}")
+    body_lines.append(f"From {len(options)} available options")
     chosen = [
         f"{truncate(pick.get('name', 'Option'), 60)} x{pick.get('quantity', 1)}"
         for group_picks in selections.values() for pick in group_picks
@@ -1726,17 +1797,18 @@ async def finish_composite_unit(state, restaurant, from_number):
         return
     menu_item = menu_item_result.data[0]
     selections = active_unit.get("selections") or {}
-    option_ids = list(dict.fromkeys(
-        pick.get("option_id") for picks in selections.values() for pick in picks if pick.get("option_id")
-    ))
-    options_by_id = {}
-    if option_ids:
-        option_result = state.supabase.table("modifier_options").select(
-            "id, name, price_delta, is_available, modifier_groups!inner(menu_item_id, menu_items!inner(restaurant_id))"
-        ).in_("id", option_ids).eq(
-            "modifier_groups.menu_items.restaurant_id", restaurant["id"]
-        ).eq("modifier_groups.menu_item_id", menu_item["id"]).execute()
-        options_by_id = {option.get("id"): option for option in option_result.data or []}
+    # The tenant check happens on the parent menu item; options come from its groups.
+    current_groups = await safe_fetch_composite_groups(
+        state, menu_item["id"], restaurant, from_number
+    )
+    if current_groups is None:
+        return
+    options_by_id = {
+        option.get("id"): option
+        for group in current_groups
+        for option in (group.get("modifier_options") or [])
+        if option.get("id")
+    }
     refreshed_selections = {}
     for group_id, picks in selections.items():
         refreshed_picks = []
@@ -1753,7 +1825,6 @@ async def finish_composite_unit(state, restaurant, from_number):
                     if selected.get("option_id") != pick.get("option_id")
                 ]
                 active_unit["selections"] = selections
-                current_groups = await fetch_composite_groups(state, menu_item["id"], restaurant)
                 active_unit["group_index"] = next(
                     (index for index, current_group in enumerate(current_groups)
                      if current_group.get("id") == group_id),
@@ -1955,19 +2026,31 @@ async def advance_composite_group(state, restaurant, from_number, active_unit):
 
 
 async def fetch_modifier_option(state, option_id, group_id, restaurant):
+    """Read one option by id/group_id after checking its parent menu item."""
     result = state.supabase.table("modifier_options").select(
-        "id, group_id, name, price_delta, unit_label, is_available, "
-        "modifier_groups!inner(menu_item_id, menu_items!inner(restaurant_id))"
-    ).eq("id", option_id).eq("group_id", group_id).eq(
-        "modifier_groups.menu_items.restaurant_id", restaurant["id"]
+        "id, group_id, name, price_delta, unit_label, is_available, display_order"
+    ).eq("id", option_id).eq("group_id", group_id).execute()
+    if not result.data:
+        return None
+    group = state.supabase.table("modifier_groups").select("id, menu_item_id").eq(
+        "id", group_id
     ).execute()
-    return result.data[0] if result.data else None
+    if not group.data:
+        return None
+    owner = state.supabase.table("menu_items").select("id").eq(
+        "id", group.data[0].get("menu_item_id")
+    ).eq("restaurant_id", restaurant["id"]).execute()
+    return result.data[0] if owner.data else None
 
 
 async def handle_modifier_reply(reply_id, state, restaurant, from_number):
     data = await state.get_data()
     active_unit = data.get("active_unit") or {}
-    groups = await fetch_composite_groups(state, active_unit.get("menu_item_id"), restaurant)
+    groups = await safe_fetch_composite_groups(
+        state, active_unit.get("menu_item_id"), restaurant, from_number
+    )
+    if groups is None:
+        return
     by_id = {group.get("id"): group for group in groups}
     walk_ids = active_unit.get("walk_ids") or [group.get("id") for group in groups]
     group_index = int(active_unit.get("group_index") or 0)
@@ -2076,7 +2159,11 @@ async def handle_modifier_quantity(msg, state, restaurant, from_number, quantity
         return
     data = await state.get_data()
     active_unit = data.get("active_unit") or {}
-    groups = await fetch_composite_groups(state, active_unit.get("menu_item_id"), restaurant)
+    groups = await safe_fetch_composite_groups(
+        state, active_unit.get("menu_item_id"), restaurant, from_number
+    )
+    if groups is None:
+        return
     by_id = {group.get("id"): group for group in groups}
     walk_ids = active_unit.get("walk_ids") or [group.get("id") for group in groups]
     group_index = int(active_unit.get("group_index") or 0)

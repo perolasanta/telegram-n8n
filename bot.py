@@ -541,16 +541,17 @@ async def show_delivery_zones(message: types.Message, state: FSMContext):
 # instead of going straight to "enter quantity" like a simple item does.
 # ---------------------------------------------------------------------
 async def start_composite_item(callback: CallbackQuery, state: FSMContext, menu_item_id: str):
-    groups = (
-        supabase.table("modifier_groups")
-        .select("*, modifier_options(*)")
-        .eq("menu_item_id", menu_item_id)
-        .eq("is_active", True)
-        .order("display_order")
-        .execute()
-        .data
-    ) or []
     data = await state.get_data()
+    try:
+        groups = await tg_fetch_groups(menu_item_id, data.get("restaurant_id"))
+    except Exception as exc:
+        logging.error(
+            "Composite group fetch failed item_id=%s restaurant_id=%s error=%s",
+            menu_item_id, data.get("restaurant_id"), type(exc).__name__,
+        )
+        await callback.message.edit_text(COMPOSITE_LOAD_ERROR, parse_mode="HTML")
+        await callback.answer()
+        return
     menu_item = (
         supabase.table("menu_items").select("id, name, price, is_available")
         .eq("id", menu_item_id).eq("restaurant_id", data.get("restaurant_id"))
@@ -591,9 +592,17 @@ async def start_composite_item(callback: CallbackQuery, state: FSMContext, menu_
         extras_asked=False, repeat_selections=None, preview_line=None,
     )
 
-    previous, unavailable = await tg_find_previous_modifiers(
-        callback.from_user.id, data.get("restaurant_id"), menu_item_id, groups
-    )
+    try:
+        previous, unavailable = await tg_find_previous_modifiers(
+            callback.from_user.id, data.get("restaurant_id"), menu_item_id, groups
+        )
+    except Exception as exc:
+        # A failed "same as last time" lookup must never block customising.
+        logging.error(
+            "Composite previous-choice lookup failed item_id=%s restaurant_id=%s error=%s",
+            menu_item_id, data.get("restaurant_id"), type(exc).__name__,
+        )
+        previous, unavailable = None, []
     if previous:
         await state.update_data(repeat_selections=previous)
         await state.set_state(CompositeOrderStates.confirming_repeat)
@@ -603,7 +612,7 @@ async def start_composite_item(callback: CallbackQuery, state: FSMContext, menu_
         ])
         await callback.message.edit_text(
             f"Same as last time?\n{tg_escape(tg_describe_selections(previous))}",
-            reply_markup=kb,
+            reply_markup=kb, parse_mode="HTML",
         )
         await callback.answer()
         return
@@ -613,6 +622,11 @@ async def start_composite_item(callback: CallbackQuery, state: FSMContext, menu_
         )
     await state.set_state(CompositeOrderStates.walking_groups)
     await show_current_group(callback, state)
+
+
+COMPOSITE_LOAD_ERROR = (
+    "Something went wrong loading this item. Please try again or pick another item."
+)
 
 
 def tg_available_options(group: dict) -> list[dict]:
@@ -691,13 +705,30 @@ def tg_composite_summary(item_name: str, quantity: int, selections: dict, base_p
     line_total, parts = compute_composite_totals(base_price, selections)
     extra = line_total - float(Decimal(str(base_price or 0)))
     text = (
-        f"*{tg_escape(item_name)}* x{quantity}\n"
+        f"<b>{tg_escape(item_name)}</b> x{quantity}\n"
         + "\n".join(f"- {tg_escape(part)}" for part in parts[:8])
         + f"\nExtra cost: ₦{extra:,.0f}\nLine total: ₦{line_total * quantity:,.0f}"
     )
     if quantity > 1:
         text += "\nThese choices will be used for all units of this item."
     return text[:1024], line_total
+
+
+def tg_composite_instruction(group: dict) -> str:
+    """Short, HTML-safe instruction line using the group's own limits."""
+    name = tg_escape(str(group.get("name") or "this group"))
+    minimum = int(group.get("min_select") or 0)
+    maximum = group.get("max_select")
+    maximum = int(maximum) if maximum is not None else None
+    if maximum == 1 or (group.get("selection_mode") == "single" and minimum <= 1):
+        return f"Choose 1 for {name}" if minimum == 1 else f"Choose up to 1 {name}"
+    if maximum is not None:
+        if minimum:
+            return f"Choose {minimum} to {maximum} for {name}"
+        return f"Choose up to {maximum} {name}"
+    if minimum:
+        return f"Choose {minimum} for {name}"
+    return f"Choose any {name}"
 
 
 def build_group_prompt(group: dict, *, group_index: int = 0, total_groups: int = 1,
@@ -717,12 +748,9 @@ def build_group_prompt(group: dict, *, group_index: int = 0, total_groups: int =
         kb.inline_keyboard.append([InlineKeyboardButton(text="✅ Done with this", callback_data="mod_group_done")])
     if group_index > 0:
         kb.inline_keyboard.append([InlineKeyboardButton(text="⬅ Back", callback_data="mod_back")])
-    minimum = int(group.get("min_select") or 0)
-    text = (
-        f"*{tg_escape(group.get('name', 'Choose an option'))}*\n"
-        f"Choose {minimum} of {len(options)} available "
-        f"({'one' if group.get('selection_mode') == 'single' else 'one or more'})"
-    )
+    text = f"<b>{tg_composite_instruction(group)}</b>"
+    if total_groups and total_groups > 0:
+        text += f"\nStep {group_index + 1} of {total_groups}"
     chosen = tg_describe_selections(selections or {})
     if chosen != "no extra choices":
         text += f"\nSo far: {tg_escape(chosen)}"
@@ -759,18 +787,36 @@ def build_composite_cart_line(menu_item: dict, selections: dict) -> tuple[str, d
 
 
 async def tg_fetch_groups(menu_item_id, restaurant_id):
+    """Fetch groups for one item; modifier_groups has no restaurant_id column.
+
+    Tenant scope comes from the parent menu_items row. Options are fetched by
+    their own group_id, never with a restaurant filter.
+    """
+    owner = supabase.table("menu_items").select("id").eq(
+        "id", menu_item_id
+    ).eq("restaurant_id", restaurant_id).execute()
+    if not owner.data:
+        return []
     groups = (
         supabase.table("modifier_groups")
-        .select("*, modifier_options(*)")
+        .select("*")
         .eq("menu_item_id", menu_item_id)
-        .eq("restaurant_id", restaurant_id)
         .eq("is_active", True)
         .order("display_order")
         .execute().data
     ) or []
+    group_ids = [group.get("id") for group in groups if group.get("id")]
+    options_by_group: dict = {}
+    if group_ids:
+        options = supabase.table("modifier_options").select("*").in_(
+            "group_id", group_ids
+        ).execute().data or []
+        for option in options:
+            options_by_group.setdefault(option.get("group_id"), []).append(option)
     for group in groups:
         group["modifier_options"] = sorted(
-            group.get("modifier_options") or [], key=lambda option: option.get("display_order") or 0
+            options_by_group.get(group.get("id")) or [],
+            key=lambda option: option.get("display_order") or 0,
         )
     return groups
 
@@ -778,7 +824,14 @@ async def tg_fetch_groups(menu_item_id, restaurant_id):
 async def prepare_composite_prompt(state: FSMContext):
     """Re-fetch groups and decide what to show next."""
     data = await state.get_data()
-    groups = await tg_fetch_groups(data.get("menu_item_id"), data.get("restaurant_id"))
+    try:
+        groups = await tg_fetch_groups(data.get("menu_item_id"), data.get("restaurant_id"))
+    except Exception as exc:
+        logging.error(
+            "Composite group fetch failed item_id=%s restaurant_id=%s error=%s",
+            data.get("menu_item_id"), data.get("restaurant_id"), type(exc).__name__,
+        )
+        return "error", None, None
     await state.update_data(groups=groups)
     by_id = {group.get("id"): group for group in groups}
     walk_ids = data.get("walk_ids") or [group.get("id") for group in groups]
@@ -816,6 +869,10 @@ async def prepare_composite_prompt(state: FSMContext):
 
 async def show_current_group(callback: CallbackQuery, state: FSMContext):
     action, text, kb = await prepare_composite_prompt(state)
+    if action == "error":
+        await callback.message.edit_text(COMPOSITE_LOAD_ERROR, parse_mode="HTML")
+        await callback.answer()
+        return
     if action == "summary":
         return await show_composite_summary(callback.message, state)
     if action == "extras":
@@ -827,17 +884,20 @@ async def show_current_group(callback: CallbackQuery, state: FSMContext):
         ])
         await callback.message.edit_text(
             f"Add extras for {tg_escape((data.get('menu_item') or {}).get('name', 'this item'))}?",
-            reply_markup=kb,
+            reply_markup=kb, parse_mode="HTML",
         )
         await callback.answer()
         return
     if action == "repeat":
         return await show_current_group(callback, state)
-    await callback.message.edit_text(text, reply_markup=kb, parse_mode="Markdown")
+    await callback.message.edit_text(text, reply_markup=kb, parse_mode="HTML")
 
 
 async def show_current_group_via_message(message: types.Message, state: FSMContext):
     action, text, kb = await prepare_composite_prompt(state)
+    if action == "error":
+        await message.answer(COMPOSITE_LOAD_ERROR, parse_mode="HTML")
+        return
     if action == "summary":
         return await show_composite_summary(message, state)
     if action == "extras":
@@ -846,11 +906,11 @@ async def show_current_group_via_message(message: types.Message, state: FSMConte
             [InlineKeyboardButton(text="Yes, add extras", callback_data="cextras_yes")],
             [InlineKeyboardButton(text="No thanks", callback_data="cextras_no")],
         ])
-        await message.answer("Add extras?", reply_markup=kb)
+        await message.answer("Add extras?", reply_markup=kb, parse_mode="HTML")
         return
     if action == "repeat":
         return await show_current_group_via_message(message, state)
-    await message.answer(text, reply_markup=kb, parse_mode="Markdown")
+    await message.answer(text, reply_markup=kb, parse_mode="HTML")
 
 
 async def show_composite_summary(target, state: FSMContext):
@@ -872,9 +932,9 @@ async def show_composite_summary(target, state: FSMContext):
     )
     await state.set_state(CompositeOrderStates.confirming_summary)
     if hasattr(target, "edit_text"):
-        await target.edit_text(text, reply_markup=kb, parse_mode="Markdown")
+        await target.edit_text(text, reply_markup=kb, parse_mode="HTML")
     else:
-        await target.answer(text, reply_markup=kb, parse_mode="Markdown")
+        await target.answer(text, reply_markup=kb, parse_mode="HTML")
 
 @dp.callback_query(CompositeOrderStates.walking_groups, F.data.startswith("mod_pick:"))
 async def on_option_picked(callback: CallbackQuery, state: FSMContext):
