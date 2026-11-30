@@ -1,0 +1,471 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Terms of Use &amp; Acceptable Use — Chowlin</title>
+<link href="https://fonts.googleapis.com/css2?family=Syne:wght@400;600;700;800&family=DM+Sans:ital,wght@0,300;0,400;0,500;1,300&display=swap" rel="stylesheet">
+<style>
+  :root {
+    --orange: #F4612A;
+    --orange-light: #FF8B5E;
+    --orange-dim: rgba(244,97,42,0.12);
+    --navy: #0D1B2A;
+    --navy-mid: #162236;
+    --navy-light: #1E2F45;
+    --cream: #FDF6EE;
+    --cream-dim: rgba(253,246,238,0.07);
+    --white: #ffffff;
+    --muted: rgba(253,246,238,0.5);
+    --border: rgba(253,246,238,0.1);
+  }
+
+  *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+  html { scroll-behavior: smooth; }
+  body {
+    font-family: 'DM Sans', sans-serif;
+    background: var(--navy);
+    color: var(--cream);
+    overflow-x: hidden;
+  }
+
+  /* NAV */
+  nav {
+    position: fixed; top: 0; left: 0; right: 0; z-index: 100;
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 1.2rem 5%;
+    background: rgba(13,27,42,0.85);
+    backdrop-filter: blur(14px);
+    border-bottom: 1px solid var(--border);
+  }
+  .logo { font-family: 'Syne', sans-serif; font-weight: 800; font-size: 1.6rem; color: var(--cream); letter-spacing: -0.02em; }
+  .logo span { color: var(--orange); }
+  nav ul { list-style: none; display: flex; gap: 2.5rem; }
+  nav ul a { color: var(--muted); text-decoration: none; font-size: 0.9rem; font-weight: 500; transition: color 0.2s; }
+  nav ul a:hover { color: var(--cream); }
+  .nav-cta { background: var(--orange); color: var(--white) !important; padding: 0.55rem 1.4rem; border-radius: 6px; font-weight: 600 !important; transition: background 0.2s !important; }
+  .nav-cta:hover { background: var(--orange-light) !important; color: var(--white) !important; }
+
+  /* HERO */
+  .hero {
+    min-height: 100vh;
+    display: flex; flex-direction: column;
+    justify-content: center; align-items: flex-start;
+    padding: 8rem 5% 5rem;
+    position: relative; overflow: hidden;
+  }
+  .hero-bg {
+    position: absolute; inset: 0; z-index: 0;
+    background:
+      radial-gradient(ellipse 60% 60% at 80% 40%, rgba(244,97,42,0.15) 0%, transparent 70%),
+      radial-gradient(ellipse 40% 50% at 20% 80%, rgba(244,97,42,0.07) 0%, transparent 60%);
+  }
+  .hero-grid {
+    position: absolute; inset: 0; z-index: 0;
+    background-image: linear-gradient(var(--border) 1px, transparent 1px), linear-gradient(90deg, var(--border) 1px, transparent 1px);
+    background-size: 60px 60px;
+    mask-image: radial-gradient(ellipse 80% 80% at 50% 50%, black 20%, transparent 80%);
+  }
+  .hero-content { position: relative; z-index: 1; max-width: 720px; }
+  .hero-badge {
+    display: inline-flex; align-items: center; gap: 0.5rem;
+    background: var(--orange-dim); border: 1px solid rgba(244,97,42,0.3);
+    color: var(--orange-light); padding: 0.4rem 1rem; border-radius: 100px;
+    font-size: 0.82rem; font-weight: 500; margin-bottom: 2rem;
+    animation: fadeUp 0.6s ease both;
+  }
+  .hero-badge::before { content: '●'; font-size: 0.5rem; animation: pulse 2s infinite; }
+  @keyframes pulse { 0%,100%{opacity:1} 50%{opacity:0.3} }
+  h1 { font-family: 'Syne', sans-serif; font-size: clamp(2.8rem, 6vw, 5rem); font-weight: 800; line-height: 1.05; letter-spacing: -0.03em; animation: fadeUp 0.6s 0.1s ease both; }
+  h1 em { font-style: normal; color: var(--orange); }
+  .hero-sub { font-size: clamp(1rem, 2vw, 1.2rem); color: var(--muted); line-height: 1.7; max-width: 520px; margin: 1.5rem 0 2.5rem; font-weight: 300; animation: fadeUp 0.6s 0.2s ease both; }
+  .hero-actions { display: flex; gap: 1rem; flex-wrap: wrap; animation: fadeUp 0.6s 0.3s ease both; }
+  .btn-primary { background: var(--orange); color: var(--white); padding: 0.9rem 2rem; border-radius: 8px; font-size: 1rem; font-weight: 600; text-decoration: none; border: none; cursor: pointer; transition: all 0.2s; display: inline-flex; align-items: center; gap: 0.5rem; }
+  .btn-primary:hover { background: var(--orange-light); transform: translateY(-2px); box-shadow: 0 8px 24px rgba(244,97,42,0.35); }
+  .btn-secondary { background: transparent; color: var(--cream); padding: 0.9rem 2rem; border-radius: 8px; font-size: 1rem; font-weight: 500; text-decoration: none; border: 1px solid var(--border); transition: all 0.2s; display: inline-flex; align-items: center; gap: 0.5rem; }
+  .btn-secondary:hover { border-color: var(--orange); color: var(--orange); }
+  .hero-stats { display: flex; gap: 3rem; margin-top: 4rem; animation: fadeUp 0.6s 0.4s ease both; }
+  .stat-num { font-family: 'Syne', sans-serif; font-size: 2rem; font-weight: 800; color: var(--orange); }
+  .stat-label { font-size: 0.82rem; color: var(--muted); margin-top: 0.2rem; }
+
+  /* PHONE MOCKUP */
+  .hero-visual { position: absolute; right: 5%; top: 50%; transform: translateY(-50%); z-index: 1; animation: floatIn 0.8s 0.3s ease both; }
+  @keyframes floatIn { from{opacity:0;transform:translateY(-40%) translateX(40px)} to{opacity:1;transform:translateY(-50%)} }
+  .phone { width: 260px; height: 520px; background: var(--navy-mid); border-radius: 36px; border: 2px solid var(--border); box-shadow: 0 40px 80px rgba(0,0,0,0.5), 0 0 0 1px rgba(255,255,255,0.05); overflow: hidden; position: relative; }
+  .phone-notch { width: 80px; height: 24px; background: var(--navy); border-radius: 0 0 16px 16px; margin: 0 auto; position: relative; z-index: 2; }
+  .phone-screen { padding: 0.5rem; }
+  .chat-msg { background: var(--navy-light); border-radius: 12px 12px 12px 2px; padding: 0.7rem 0.9rem; margin: 0.5rem 0; font-size: 0.72rem; line-height: 1.5; color: var(--cream); max-width: 85%; }
+  .chat-msg.right { background: var(--orange); margin-left: auto; border-radius: 12px 12px 2px 12px; text-align: right; }
+  .chat-msg .label { font-size: 0.6rem; color: var(--muted); margin-bottom: 0.2rem; }
+  .chat-btn-row { display: flex; gap: 0.4rem; margin: 0.4rem 0; }
+  .chat-btn { background: var(--orange-dim); border: 1px solid rgba(244,97,42,0.3); color: var(--orange-light); padding: 0.35rem 0.6rem; border-radius: 6px; font-size: 0.65rem; font-weight: 500; flex: 1; text-align: center; }
+
+  /* SECTIONS */
+  section { padding: 6rem 5%; }
+  .section-label { font-size: 0.8rem; font-weight: 600; letter-spacing: 0.1em; text-transform: uppercase; color: var(--orange); margin-bottom: 1rem; }
+  h2 { font-family: 'Syne', sans-serif; font-size: clamp(2rem, 4vw, 3rem); font-weight: 800; letter-spacing: -0.02em; line-height: 1.1; }
+  h2 em { font-style: normal; color: var(--orange); }
+
+  /* HOW IT WORKS */
+  .steps { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 1.5rem; margin-top: 4rem; }
+  .step { background: var(--navy-mid); border: 1px solid var(--border); border-radius: 16px; padding: 2rem; position: relative; overflow: hidden; transition: transform 0.2s, border-color 0.2s; }
+  .step:hover { transform: translateY(-4px); border-color: rgba(244,97,42,0.4); }
+  .step::before { content: attr(data-num); position: absolute; top: -0.5rem; right: 1rem; font-family: 'Syne', sans-serif; font-size: 5rem; font-weight: 800; color: var(--cream-dim); line-height: 1; }
+  .step-icon { font-size: 2rem; margin-bottom: 1rem; }
+  .step h3 { font-family: 'Syne', sans-serif; font-size: 1.1rem; font-weight: 700; margin-bottom: 0.5rem; }
+  .step p { font-size: 0.9rem; color: var(--muted); line-height: 1.6; }
+
+  /* FEATURES */
+  .features-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 1.5rem; margin-top: 4rem; }
+  .feature-card { background: var(--cream-dim); border: 1px solid var(--border); border-radius: 16px; padding: 2rem; transition: all 0.2s; }
+  .feature-card:hover { background: rgba(244,97,42,0.06); border-color: rgba(244,97,42,0.3); }
+  .feature-icon { width: 48px; height: 48px; background: var(--orange-dim); border-radius: 12px; display: flex; align-items: center; justify-content: center; font-size: 1.4rem; margin-bottom: 1.2rem; }
+  .feature-card h3 { font-family: 'Syne', sans-serif; font-size: 1.05rem; font-weight: 700; margin-bottom: 0.5rem; }
+  .feature-card p { font-size: 0.88rem; color: var(--muted); line-height: 1.65; }
+
+  /* PRICING */
+  .pricing-intro { color: var(--muted); margin-top: 1rem; font-size: 0.95rem; max-width: 620px; }
+  .pricing-intro strong { color: var(--cream); }
+
+  /* discount banner */
+  .promo-banner {
+    display: inline-flex; align-items: center; gap: 0.7rem;
+    background: linear-gradient(135deg, rgba(244,97,42,0.18), rgba(244,97,42,0.06));
+    border: 1px solid rgba(244,97,42,0.4);
+    border-radius: 10px; padding: 0.75rem 1.2rem;
+    margin: 1.5rem 0 2.5rem;
+    font-size: 0.88rem; line-height: 1.5;
+  }
+  .promo-banner strong { color: var(--orange-light); font-size: 1rem; }
+  .promo-tag {
+    background: var(--orange); color: var(--white);
+    font-size: 0.7rem; font-weight: 700; letter-spacing: 0.05em;
+    padding: 0.2rem 0.55rem; border-radius: 4px; white-space: nowrap;
+  }
+
+  .pricing-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+    gap: 1.5rem;
+    max-width: 1100px;
+  }
+  .pricing-card { background: var(--navy-mid); border: 1px solid var(--border); border-radius: 20px; padding: 2.5rem 2rem; position: relative; transition: all 0.2s; display: flex; flex-direction: column; }
+  .pricing-card.featured { border-color: var(--orange); background: linear-gradient(135deg, rgba(244,97,42,0.08) 0%, var(--navy-mid) 60%); }
+  .pricing-card.delivery-card { border-color: rgba(100,180,255,0.3); background: linear-gradient(135deg, rgba(100,180,255,0.05) 0%, var(--navy-mid) 60%); }
+  .pricing-card:hover { transform: translateY(-4px); }
+  .popular-tag { position: absolute; top: -1px; left: 50%; transform: translateX(-50%); background: var(--orange); color: var(--white); font-size: 0.72rem; font-weight: 700; letter-spacing: 0.05em; text-transform: uppercase; padding: 0.3rem 1rem; border-radius: 0 0 8px 8px; white-space: nowrap; }
+  .delivery-tag { position: absolute; top: -1px; left: 50%; transform: translateX(-50%); background: #3B82F6; color: var(--white); font-size: 0.72rem; font-weight: 700; letter-spacing: 0.05em; text-transform: uppercase; padding: 0.3rem 1rem; border-radius: 0 0 8px 8px; white-space: nowrap; }
+  .plan-name { font-family: 'Syne', sans-serif; font-size: 1rem; font-weight: 700; color: var(--muted); text-transform: uppercase; letter-spacing: 0.08em; margin-bottom: 1rem; }
+  .plan-setup { font-size: 0.82rem; color: var(--muted); margin-bottom: 0.3rem; }
+  .plan-price { font-family: 'Syne', sans-serif; font-size: 2.4rem; font-weight: 800; color: var(--cream); }
+  .plan-price span { font-size: 1rem; font-weight: 400; color: var(--muted); }
+  .plan-first-month { font-size: 0.78rem; color: var(--orange-light); margin-top: 0.3rem; font-style: italic; }
+  .plan-divider { border: none; border-top: 1px solid var(--border); margin: 1.5rem 0; }
+  .plan-features { list-style: none; display: flex; flex-direction: column; gap: 0.7rem; flex: 1; }
+  .plan-features li { font-size: 0.88rem; color: var(--muted); display: flex; align-items: flex-start; gap: 0.6rem; }
+  .plan-features li::before { content: '✓'; color: var(--orange); font-weight: 700; flex-shrink: 0; }
+  .plan-features li.highlight { color: var(--cream); }
+  .plan-cta { display: block; text-align: center; margin-top: 2rem; padding: 0.85rem; border-radius: 8px; font-weight: 600; font-size: 0.95rem; text-decoration: none; transition: all 0.2s; }
+  .plan-cta.outline { border: 1px solid var(--border); color: var(--cream); }
+  .plan-cta.outline:hover { border-color: var(--orange); color: var(--orange); }
+  .plan-cta.solid { background: var(--orange); color: var(--white); }
+  .plan-cta.solid:hover { background: var(--orange-light); }
+  .plan-cta.blue { background: #3B82F6; color: var(--white); }
+  .plan-cta.blue:hover { background: #60A5FA; }
+  .annual-note { color: var(--muted); margin-top: 2rem; font-size: 0.85rem; max-width: 700px; }
+  .annual-note strong { color: var(--cream); }
+  .annual-note a { color: var(--orange); text-decoration: none; }
+
+  /* WHATSAPP ADD-ON */
+  .whatsapp-addon {
+    margin-top: 3rem;
+    max-width: 1100px;
+    background: linear-gradient(135deg, rgba(37,211,102,0.08) 0%, var(--navy-mid) 55%);
+    border: 1px solid rgba(37,211,102,0.35);
+    border-radius: 20px;
+    padding: 2.5rem;
+  }
+  .addon-header { display: flex; gap: 1rem; align-items: flex-start; margin-bottom: 1.8rem; }
+  .addon-icon { font-size: 1.8rem; line-height: 1; }
+  .addon-title-row { display: flex; align-items: center; gap: 0.6rem; flex-wrap: wrap; }
+  .addon-title { font-family: 'Syne', sans-serif; font-size: 1.25rem; font-weight: 800; }
+  .addon-badge { background: #25D366; color: #06210f; font-size: 0.65rem; font-weight: 700; letter-spacing: 0.05em; padding: 0.2rem 0.55rem; border-radius: 4px; text-transform: uppercase; }
+  .addon-sub { color: var(--muted); font-size: 0.9rem; margin-top: 0.5rem; max-width: 580px; line-height: 1.6; }
+  .addon-body { display: flex; flex-wrap: wrap; gap: 2.5rem 3rem; align-items: flex-start; }
+  .addon-pricing { display: flex; gap: 2rem; flex-wrap: wrap; }
+  .addon-price-label { font-size: 0.78rem; color: var(--muted); margin-bottom: 0.4rem; }
+  .addon-price { font-family: 'Syne', sans-serif; font-size: 1.7rem; font-weight: 800; }
+  .addon-price span { font-size: 0.9rem; font-weight: 400; color: var(--muted); }
+  .addon-price.placeholder { color: #E4002B; background: #FFD60A; padding: 0.15rem 0.55rem; border-radius: 4px; display: inline-block; }
+  .addon-features { list-style: none; display: flex; flex-direction: column; gap: 0.55rem; flex: 1; min-width: 260px; }
+  .addon-features li { font-size: 0.86rem; color: var(--muted); display: flex; gap: 0.5rem; align-items: flex-start; }
+  .addon-features li::before { content: '✓'; color: #25D366; font-weight: 700; flex-shrink: 0; }
+  .addon-note { margin-top: 1.5rem; font-size: 0.8rem; color: var(--muted); }
+  .addon-note strong { color: var(--cream); }
+
+  /* TESTIMONIALS */
+  .testimonial-section { background: var(--navy-mid); }
+  .testimonial-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 1.5rem; margin-top: 4rem; }
+  .testimonial { background: var(--navy); border: 1px solid var(--border); border-radius: 16px; padding: 2rem; }
+  .testimonial p { font-size: 0.95rem; line-height: 1.7; color: var(--cream); font-style: italic; margin-bottom: 1.5rem; }
+  .testimonial-author { display: flex; align-items: center; gap: 0.8rem; }
+  .author-avatar { width: 40px; height: 40px; border-radius: 50%; background: var(--orange-dim); border: 1px solid rgba(244,97,42,0.3); display: flex; align-items: center; justify-content: center; font-size: 1.1rem; }
+  .author-name { font-weight: 600; font-size: 0.9rem; }
+  .author-role { font-size: 0.78rem; color: var(--muted); }
+
+  /* CTA BAND */
+  .cta-section { background: var(--orange); padding: 5rem 5%; text-align: center; position: relative; overflow: hidden; }
+  .cta-section::before { content: ''; position: absolute; inset: 0; background: url("data:image/svg+xml,%3Csvg width='60' height='60' viewBox='0 0 60 60' xmlns='http://www.w3.org/2000/svg'%3E%3Cg fill='none' fill-rule='evenodd'%3E%3Cg fill='%23ffffff' fill-opacity='0.05'%3E%3Cpath d='M36 34v-4h-2v4h-4v2h4v4h2v-4h4v-2h-4zm0-30V0h-2v4h-4v2h4v4h2V6h4V4h-4zM6 34v-4H4v4H0v2h4v4h2v-4h4v-2H6zM6 4V0H4v4H0v2h4v4h2V6h4V4H6z'/%3E%3C/g%3E%3C/g%3E%3C/svg%3E"); }
+  .cta-section h2 { color: var(--white); position: relative; margin-bottom: 1rem; }
+  .cta-section p { color: rgba(255,255,255,0.8); font-size: 1.1rem; max-width: 500px; margin: 0 auto 2.5rem; position: relative; }
+  .cta-buttons { display: flex; gap: 1rem; justify-content: center; flex-wrap: wrap; position: relative; }
+  .btn-white { background: var(--white); color: var(--orange); padding: 0.9rem 2rem; border-radius: 8px; font-size: 1rem; font-weight: 700; text-decoration: none; transition: all 0.2s; display: inline-flex; align-items: center; gap: 0.5rem; }
+  .btn-white:hover { transform: translateY(-2px); box-shadow: 0 8px 24px rgba(0,0,0,0.2); }
+  .btn-outline-white { background: transparent; color: var(--white); padding: 0.9rem 2rem; border-radius: 8px; font-size: 1rem; font-weight: 600; text-decoration: none; border: 2px solid rgba(255,255,255,0.6); transition: all 0.2s; display: inline-flex; align-items: center; gap: 0.5rem; }
+  .btn-outline-white:hover { border-color: var(--white); background: rgba(255,255,255,0.1); }
+
+  /* FOOTER */
+  footer { background: var(--navy); border-top: 1px solid var(--border); padding: 3rem 5%; text-align: center; }
+  .footer-logo { font-family: 'Syne', sans-serif; font-size: 1.4rem; font-weight: 800; margin-bottom: 1rem; }
+  .footer-logo span { color: var(--orange); }
+  footer p { font-size: 0.85rem; color: var(--muted); }
+  .footer-links { display: flex; gap: 2rem; justify-content: center; margin: 1.5rem 0; flex-wrap: wrap; }
+  .footer-links a { color: var(--muted); text-decoration: none; font-size: 0.85rem; transition: color 0.2s; }
+  .footer-links a:hover { color: var(--orange); }
+
+  @keyframes fadeUp { from { opacity: 0; transform: translateY(20px); } to { opacity: 1; transform: translateY(0); } }
+
+  /* RESPONSIVE */
+  @media (max-width: 768px) {
+    nav ul { display: none; }
+    .hero-visual { display: none; }
+    .hero { padding-top: 7rem; }
+    .hero-stats { gap: 2rem; flex-wrap: wrap; }
+    .pricing-grid { grid-template-columns: 1fr; }
+  }
+
+
+  /* ===== LEGAL / POLICY PAGES ===== */
+  a.logo { text-decoration: none; }
+  .legal-hero { min-height: auto; padding-top: 10rem; padding-bottom: 2rem; }
+  .legal-hero h1 { font-size: clamp(2.2rem, 4.5vw, 3.2rem); }
+  .legal-updated { font-size: 0.82rem; color: var(--muted); margin-top: 1.5rem; }
+  .legal-section { padding: 1rem 5% 6rem; }
+  .legal-wrap { max-width: 780px; }
+  .legal-wrap section { padding: 0 0 3rem; }
+  .legal-wrap h2 { font-size: clamp(1.6rem, 3.5vw, 2.2rem); margin-bottom: 1.2rem; }
+  .legal-wrap h3 {
+    font-family: 'Syne', sans-serif; font-size: 1.08rem; font-weight: 700;
+    color: var(--cream); margin: 2rem 0 0.7rem;
+  }
+  .legal-wrap p, .legal-wrap li { font-size: 0.95rem; line-height: 1.8; color: var(--muted); }
+  .legal-wrap p { margin-bottom: 1rem; }
+  .legal-wrap strong { color: var(--cream); font-weight: 600; }
+  .legal-wrap a { color: var(--orange-light); text-decoration: none; overflow-wrap: anywhere; }
+  .legal-wrap a:hover { text-decoration: underline; }
+  .legal-wrap ul { list-style: none; margin: 0.8rem 0 1.3rem; }
+  .legal-wrap ul li { position: relative; padding-left: 1.3rem; margin-bottom: 0.6rem; }
+  .legal-wrap ul li::before { content: '•'; color: var(--orange); position: absolute; left: 0; font-weight: 700; }
+  .legal-note {
+    background: var(--orange-dim); border: 1px solid rgba(244,97,42,0.3);
+    border-radius: 14px; padding: 1.5rem 1.7rem; margin: 1.8rem 0;
+  }
+  .legal-note p:last-child { margin-bottom: 0; }
+  .legal-note .note-label {
+    font-size: 0.76rem; font-weight: 700; letter-spacing: 0.1em;
+    text-transform: uppercase; color: var(--orange-light); margin-bottom: 0.6rem;
+  }
+  .legal-index, .legal-related {
+    background: var(--navy-mid); border: 1px solid var(--border);
+    border-radius: 16px; padding: 1.8rem 2rem; margin-bottom: 3rem;
+  }
+  .legal-index .section-label { margin-bottom: 0.9rem; }
+  .legal-index ul { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 0.5rem 1.5rem; }
+  .legal-index ul li { font-size: 0.88rem; }
+  .legal-related { margin-top: 1rem; margin-bottom: 0; }
+  .legal-related ul { display: flex; flex-wrap: wrap; gap: 0.8rem 2rem; margin-bottom: 0; }
+  .legal-related ul li { padding-left: 0; }
+  .legal-related ul li::before { content: '→'; color: var(--orange); margin-right: 0.45rem; }
+  .legal-divider { border: none; border-top: 1px solid var(--border); margin: 2.5rem 0; }
+
+  @media (max-width: 768px) {
+    .legal-hero { padding-top: 8.5rem; padding-bottom: 1rem; }
+    .legal-section { padding-top: 0.5rem; padding-bottom: 4rem; }
+    .legal-index, .legal-related, .legal-note { padding: 1.2rem; }
+    .legal-index ul { grid-template-columns: 1fr; }
+  }
+
+</style>
+</head>
+<body>
+
+<!-- NAV -->
+<nav>
+  <a href="/" class="logo">Chow<span>lin</span></a>
+  <ul>
+    <li><a href="/#how">How it works</a></li>
+    <li><a href="/#features">Features</a></li>
+    <li><a href="/#pricing">Pricing</a></li>
+    <li><a href="/#contact" class="nav-cta">Get Started</a></li>
+  </ul>
+</nav>
+
+<!-- HERO -->
+<section class="hero legal-hero">
+  <div class="hero-bg"></div>
+  <div class="hero-grid"></div>
+  <div class="hero-content">
+    <div class="hero-badge">Legal &amp; policies</div>
+    <h1>Terms of <em>Use</em> &amp;<br>Acceptable Use</h1>
+    <p class="hero-sub">The rules for using Chowlin's ordering software, and how responsibilities are shared between Chowlin, restaurants and customers.</p>
+    <p class="legal-updated">Last updated: 30 November 2026</p>
+  </div>
+</section>
+
+<!-- POLICY CONTENT -->
+<section class="legal-section">
+  <div class="legal-wrap">
+    <div class="legal-index"><div class="section-label">On this page</div><ul><li><a href="#about">The short version</a></li><li><a href="#acceptance">Acceptance</a></li><li><a href="#eligibility">Who can use Chowlin</a></li><li><a href="#orders">Your order</a></li><li><a href="#payments">Payments</a></li><li><a href="#delivery">Fulfilment</a></li><li><a href="#acceptable-use">Acceptable use</a></li><li><a href="#intellectual-property">Ownership</a></li><li><a href="#data">Your information</a></li><li><a href="#changes">Availability &amp; changes</a></li><li><a href="#contact-details">Contact</a></li></ul></div>
+
+<!-- ABOUT -->
+<section id="about">
+  <div class="section-label">The short version</div>
+  <h2>Chowlin is the software.<br><em>The restaurant is the seller.</em></h2>
+  <p>Chowlin is an ordering and management tool supplied by PETBELL Integrated Services to restaurants and bars. It lets customers browse a menu, place an order and pay through Telegram or WhatsApp, and lets restaurant staff receive, prepare and manage that order.</p>
+  <div class="legal-note">
+    <div class="note-label">Important</div>
+    <p>Chowlin does not cook, package, sell or deliver food. The restaurant you order from is the seller and is solely responsible for preparing your order, delivering it, and handling any cancellation, complaint or refund. Chowlin provides the software, the order record and the receipt.</p>
+  </div>
+</section>
+
+<!-- ACCEPTANCE -->
+<section id="acceptance">
+  <div class="section-label">Agreement</div>
+  <h2>Acceptance of <em>these terms</em></h2>
+  <p>By scanning a restaurant's QR code, using a Chowlin-powered bot, placing an order, or using the Chowlin service, you agree to these Terms of Use. If you do not agree, please do not use the service.</p>
+  <p>These terms govern your use of Chowlin's software. They do not replace the restaurant's own terms, prices or policies, which apply to the food and drink you buy from that restaurant.</p>
+</section>
+
+<!-- ELIGIBILITY -->
+<section id="eligibility">
+  <div class="section-label">Using the service</div>
+  <h2>Who can <em>use Chowlin</em></h2>
+  <ul>
+    <li>You must be at least 18 years old, or have the permission and supervision of a parent or guardian.</li>
+    <li>You must provide accurate information, including a correct name, phone number, delivery address and payment details.</li>
+    <li>You are responsible for keeping your Telegram or WhatsApp account secure and for activity carried out through it.</li>
+    <li>Restaurants using Chowlin must be legally allowed to operate, must set their own prices and must keep their menu information accurate.</li>
+  </ul>
+</section>
+
+<!-- ORDERS -->
+<section id="orders">
+  <div class="section-label">Orders</div>
+  <h2>Your order is with<br><em>the restaurant</em></h2>
+  <p>When you confirm an order, the agreement to supply food or drink is between you and the restaurant. Chowlin records the order, sends it to the restaurant's kitchen and sends you an order reference and receipt. The order reference and receipt are records of the transaction; they are not a guarantee of fulfilment by Chowlin.</p>
+  <p>Menu items, prices, taxes and availability are set by the restaurant and may change. The total shown at checkout — including any delivery fee or payment processing charge — is the amount you authorise. Order status messages such as received, preparing, ready, on its way and delivered reflect actions taken by restaurant staff, not by Chowlin.</p>
+  <p>You may cancel an order where the restaurant allows it, typically before preparation begins. Once the restaurant has started preparing an order, cancellation is at the restaurant's discretion; contact it directly through the order chat.</p>
+</section>
+
+<!-- PAYMENTS -->
+<section id="payments">
+  <div class="section-label">Payments</div>
+  <h2>Money goes to<br><em>the restaurant</em></h2>
+  <p>Depending on what the restaurant offers, you can pay by cash, bank transfer with proof of payment, pay on delivery, or card and bank transfer through Paystack. Cash and pay-on-delivery amounts are collected by the restaurant. Bank transfers are paid into the restaurant's own account. Paystack payments settle to the restaurant's Paystack account.</p>
+  <p>Chowlin does not hold your food payment. Where online payment is used, the amount shown at checkout may include the payment provider's processing charge; this is shown before you pay. A payment that fails, arrives late, or does not match the order may be held for review by the restaurant before the order is prepared.</p>
+  <div class="legal-note">
+    <div class="note-label">Refunds</div>
+    <p>The restaurant fulfils each order and is responsible for its refunds and cancellations. Customers contact the restaurant directly through the order chat, and Chowlin provides order records and receipts to help resolve disputes. See our <a href="/refund-policy">Refund Policy</a>.</p>
+  </div>
+</section>
+
+<!-- DELIVERY -->
+<section id="delivery">
+  <div class="section-label">Fulfilment</div>
+  <h2>Dine-in, pickup<br>and <em>delivery</em></h2>
+  <p>Orders may be placed from a table QR code, for pickup, or for delivery to an address you provide. Delivery areas, fees and whether pickup is offered are decided by the restaurant. Delivery is carried out by the restaurant or its rider, not by Chowlin. Read the <a href="/delivery-policy">Delivery Policy</a> for details.</p>
+</section>
+
+<!-- ACCEPTABLE USE -->
+<section id="acceptable-use">
+  <div class="section-label">Acceptable use</div>
+  <h2>What you <em>must not do</em></h2>
+  <p>To keep the service working for everyone, you must not:</p>
+  <ul>
+    <li>Place fake, fraudulent or repeat orders, or submit false proof of payment.</li>
+    <li>Harass, threaten or abuse restaurant staff, riders, other customers or Chowlin support.</li>
+    <li>Use bots, scripts or scraping to access menus, order data or the service beyond normal use.</li>
+    <li>Attempt to bypass security, access another person's account or order, or interfere with the bots or servers.</li>
+    <li>Send unlawful, obscene or infringing material through the service, or use it for anything illegal.</li>
+    <li>Use the service to advertise or spam other users.</li>
+  </ul>
+  <p>If you break these rules, we or the restaurant may restrict your access to the service. Report abuse to <a href="mailto:support@petbell.com.ng">support@petbell.com.ng</a>.</p>
+</section>
+
+<!-- IP -->
+<section id="intellectual-property">
+  <div class="section-label">Ownership</div>
+  <h2>Content and <em>intellectual property</em></h2>
+  <p>Chowlin's software, bots, branding and documentation belong to PETBELL Integrated Services. You may use them only to place and manage orders. Menu descriptions, images and prices shown through the service belong to the restaurant that supplied them. You may not copy, modify or commercially reuse either without permission.</p>
+</section>
+
+<!-- DATA -->
+<section id="data">
+  <div class="section-label">Your information</div>
+  <h2>How order data <em>is used</em></h2>
+  <p>We process your name or chat identifier, phone number, order details, delivery address or location pin and payment status so the restaurant can fulfil your order and so we can provide receipts and support. This information is shared with the restaurant you order from. To ask about your data, contact <a href="mailto:support@petbell.com.ng">support@petbell.com.ng</a>.</p>
+</section>
+
+<!-- CHANGES -->
+<section id="changes">
+  <div class="section-label">Service terms</div>
+  <h2>Availability and <em>changes</em></h2>
+  <p>The service is provided on an "as is" basis. We may carry out maintenance or change features, and we are not responsible for losses arising from the restaurant's food, pricing, delays or conduct. We may update these terms; the current version will always be posted on this page with its last-updated date.</p>
+</section>
+
+<!-- CONTACT DETAILS -->
+<section id="contact-details">
+  <div class="section-label">Contact</div>
+  <h2>Reach <em>Chowlin support</em></h2>
+  <p>Email <a href="mailto:support@petbell.com.ng">support@petbell.com.ng</a> or call/WhatsApp <a href="tel:+2348066644210">+234 806 664 4210</a>. For an issue with a particular order, use the chat in which you placed it so the restaurant can respond directly.</p>
+</section>
+
+    <div class="legal-related">
+  <div class="section-label">Related policies</div>
+  <ul>
+    <li><a href="/terms">Terms of Use</a></li>
+    <li><a href="/delivery-policy">Delivery Policy</a></li>
+    <li><a href="/refund-policy">Refund Policy</a></li>
+  </ul>
+</div>
+  </div>
+</section>
+
+<!-- CONTACT -->
+<section class="cta-section">
+  <h2>Questions about<br>this policy?</h2>
+  <p>For questions about the Chowlin software or these policies, contact our support team. For a specific food order, contact the restaurant directly through your order chat — we can supply the order records to help.</p>
+  <div class="cta-buttons">
+    <a href="mailto:support@petbell.com.ng" class="btn-white">✉️ support@petbell.com.ng</a>
+    <a href="tel:+2348066644210" class="btn-outline-white">📞 +234 806 664 4210</a>
+  </div>
+</section>
+
+<footer>
+  <div class="footer-logo">Chow<span>lin</span></div>
+  <div class="footer-links">
+    <a href="/#how">How it works</a>
+    <a href="/#features">Features</a>
+    <a href="/#pricing">Pricing</a>
+    <a href="/terms">Terms of Use</a>
+    <a href="/delivery-policy">Delivery Policy</a>
+    <a href="/refund-policy">Refund Policy</a>
+    <a href="https://wa.me/08066644210">WhatsApp</a>
+    <a href="mailto:hello@petbell.com.ng">Email</a>
+  </div>
+  <p>© 2026 Chowlin — Telegram food ordering for restaurants &amp; bars across Nigeria.<br>
+  <span style="font-size:0.78rem; opacity:0.6;">A product of <a href="https://petbell.com.ng" style="color:var(--orange); text-decoration:none;">PETBELL Integrated Services</a></span></p>
+</footer>
+
+</body>
+</html>
