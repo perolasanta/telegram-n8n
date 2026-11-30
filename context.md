@@ -41,7 +41,7 @@ The application is an async Python service. It is deployed behind FastAPI webhoo
 | `POST /webhook/paystack` | Verifies Paystack HMAC (SHA-512, unchanged), confirms Paystack payments idempotently, handles rejected transfers, notifies the kitchen, deducts stock, and sends a receipt. Missing/invalid signature (or unset secret) returns 401; unparseable/non-object JSON returns 400; recognized but duplicate, ignored, mismatched, incomplete or already-handled events return 200; an unexpected exception after signature verification returns 500 with the safe reference logged so Paystack can retry confirmation (idempotent). |
 | `GET /paystack/callback` | Simple browser confirmation page; it does not confirm a payment. The `reference`/`trxref` value is HTML-escaped before display. |
 | `POST /webhook/delivery/{restaurant_id}` | Routes Telegram updates to a restaurant-specific delivery bot. Verifies the Telegram secret header when configured. |
-| `POST /admin/paystack/subaccount/{restaurant_id}` | Creates a Paystack subaccount using the restaurant's `commission_percentage` (default 0) as Paystack `percentage_charge`; requires `X-Admin-Key` (missing or wrong key returns HTTP 401). Previously it used the now-unused `PAYSTACK_COMMISSION_PERCENTAGE` env value (default 5); this affects subaccounts created from now on. |
+| `POST /admin/paystack/subaccount/{restaurant_id}` | Creates a Paystack subaccount using the restaurant's `commission_percentage` (default 0) as Paystack `percentage_charge`; requires `X-Admin-Key` (missing or wrong key returns HTTP 401). Previously it used the now-unused `PAYSTACK_COMMISSION_PERCENTAGE` env value (default 0); this affects subaccounts created from now on. |
 | `POST /admin/whatsapp/resync-catalog/{restaurant_id}` | Pushes mapped item availability and visibility to the tenant's Meta catalog; requires `X-Admin-Key` (401 on missing/wrong key), and returns attempted/synced/failed counts, catalog id, request shape, retry attempts, visibility support, and up to five safe Meta errors. |
 | `POST /admin/reload-delivery-bots` | Loads/removes dedicated delivery bots and re-registers new ones with the Telegram secret when configured; requires `X-Admin-Key` (401 on missing/wrong key). |
 
@@ -392,7 +392,7 @@ Runtime environment variables:
 | `ADMIN_API_KEY` | Required to use the protected admin HTTP endpoints | Secret sent in the `X-Admin-Key` header. |
 | `RUSH_HOUR_PENDING_THRESHOLD` | Optional; defaults to `5` | Pending-order threshold for kitchen rush alerts. |
 | `PAYSTACK_SECRET_KEY` | Required to use Paystack | Paystack API/webhook secret. |
-| `PAYSTACK_COMMISSION_PERCENTAGE` | Unused / deprecated | Previously the default 5% commission on payments and subaccount creation. Commission now comes only from `restaurants.commission_percentage` (default 0), so this variable has no effect and needs no new deployment value. |
+| `PAYSTACK_COMMISSION_PERCENTAGE` | Unused / deprecated | Previously the default 0% commission on payments and subaccount creation. Commission now comes only from `restaurants.commission_percentage` (default 0), so this variable has no effect and needs no new deployment value. |
 | `WHATSAPP_COMPOSITES_ENABLED` | Optional; defaults to `false` | Set to `true` to enable WhatsApp composite modifier selection; false/unset rejects composite catalog items. |
 | `CHOWLIN_HOST_PORT` | Optional; defaults to `8001` | Host port published by Docker Compose; container port remains `8001`. |
 
