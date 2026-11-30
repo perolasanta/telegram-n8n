@@ -1,0 +1,651 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Chowlin — Telegram Food Ordering for Restaurants & Bars</title>
+<link href="https://fonts.googleapis.com/css2?family=Syne:wght@400;600;700;800&family=DM+Sans:ital,wght@0,300;0,400;0,500;1,300&display=swap" rel="stylesheet">
+<style>
+  :root {
+    --orange: #F4612A;
+    --orange-light: #FF8B5E;
+    --orange-dim: rgba(244,97,42,0.12);
+    --navy: #0D1B2A;
+    --navy-mid: #162236;
+    --navy-light: #1E2F45;
+    --cream: #FDF6EE;
+    --cream-dim: rgba(253,246,238,0.07);
+    --white: #ffffff;
+    --muted: rgba(253,246,238,0.5);
+    --border: rgba(253,246,238,0.1);
+  }
+
+  *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+  html { scroll-behavior: smooth; }
+  body {
+    font-family: 'DM Sans', sans-serif;
+    background: var(--navy);
+    color: var(--cream);
+    overflow-x: hidden;
+  }
+
+  /* NAV */
+  nav {
+    position: fixed; top: 0; left: 0; right: 0; z-index: 100;
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 1.2rem 5%;
+    background: rgba(13,27,42,0.85);
+    backdrop-filter: blur(14px);
+    border-bottom: 1px solid var(--border);
+  }
+  .logo { font-family: 'Syne', sans-serif; font-weight: 800; font-size: 1.6rem; color: var(--cream); letter-spacing: -0.02em; }
+  .logo span { color: var(--orange); }
+  nav ul { list-style: none; display: flex; gap: 2.5rem; }
+  nav ul a { color: var(--muted); text-decoration: none; font-size: 0.9rem; font-weight: 500; transition: color 0.2s; }
+  nav ul a:hover { color: var(--cream); }
+  .nav-cta { background: var(--orange); color: var(--white) !important; padding: 0.55rem 1.4rem; border-radius: 6px; font-weight: 600 !important; transition: background 0.2s !important; }
+  .nav-cta:hover { background: var(--orange-light) !important; color: var(--white) !important; }
+
+  /* HERO */
+  .hero {
+    min-height: 100vh;
+    display: flex; flex-direction: column;
+    justify-content: center; align-items: flex-start;
+    padding: 8rem 5% 5rem;
+    position: relative; overflow: hidden;
+  }
+  .hero-bg {
+    position: absolute; inset: 0; z-index: 0;
+    background:
+      radial-gradient(ellipse 60% 60% at 80% 40%, rgba(244,97,42,0.15) 0%, transparent 70%),
+      radial-gradient(ellipse 40% 50% at 20% 80%, rgba(244,97,42,0.07) 0%, transparent 60%);
+  }
+  .hero-grid {
+    position: absolute; inset: 0; z-index: 0;
+    background-image: linear-gradient(var(--border) 1px, transparent 1px), linear-gradient(90deg, var(--border) 1px, transparent 1px);
+    background-size: 60px 60px;
+    mask-image: radial-gradient(ellipse 80% 80% at 50% 50%, black 20%, transparent 80%);
+  }
+  .hero-content { position: relative; z-index: 1; max-width: 720px; }
+  .hero-badge {
+    display: inline-flex; align-items: center; gap: 0.5rem;
+    background: var(--orange-dim); border: 1px solid rgba(244,97,42,0.3);
+    color: var(--orange-light); padding: 0.4rem 1rem; border-radius: 100px;
+    font-size: 0.82rem; font-weight: 500; margin-bottom: 2rem;
+    animation: fadeUp 0.6s ease both;
+  }
+  .hero-badge::before { content: '●'; font-size: 0.5rem; animation: pulse 2s infinite; }
+  @keyframes pulse { 0%,100%{opacity:1} 50%{opacity:0.3} }
+  h1 { font-family: 'Syne', sans-serif; font-size: clamp(2.8rem, 6vw, 5rem); font-weight: 800; line-height: 1.05; letter-spacing: -0.03em; animation: fadeUp 0.6s 0.1s ease both; }
+  h1 em { font-style: normal; color: var(--orange); }
+  .hero-sub { font-size: clamp(1rem, 2vw, 1.2rem); color: var(--muted); line-height: 1.7; max-width: 520px; margin: 1.5rem 0 2.5rem; font-weight: 300; animation: fadeUp 0.6s 0.2s ease both; }
+  .hero-actions { display: flex; gap: 1rem; flex-wrap: wrap; animation: fadeUp 0.6s 0.3s ease both; }
+  .btn-primary { background: var(--orange); color: var(--white); padding: 0.9rem 2rem; border-radius: 8px; font-size: 1rem; font-weight: 600; text-decoration: none; border: none; cursor: pointer; transition: all 0.2s; display: inline-flex; align-items: center; gap: 0.5rem; }
+  .btn-primary:hover { background: var(--orange-light); transform: translateY(-2px); box-shadow: 0 8px 24px rgba(244,97,42,0.35); }
+  .btn-secondary { background: transparent; color: var(--cream); padding: 0.9rem 2rem; border-radius: 8px; font-size: 1rem; font-weight: 500; text-decoration: none; border: 1px solid var(--border); transition: all 0.2s; display: inline-flex; align-items: center; gap: 0.5rem; }
+  .btn-secondary:hover { border-color: var(--orange); color: var(--orange); }
+  .hero-stats { display: flex; gap: 3rem; margin-top: 4rem; animation: fadeUp 0.6s 0.4s ease both; }
+  .stat-num { font-family: 'Syne', sans-serif; font-size: 2rem; font-weight: 800; color: var(--orange); }
+  .stat-label { font-size: 0.82rem; color: var(--muted); margin-top: 0.2rem; }
+
+  /* PHONE MOCKUP */
+  .hero-visual { position: absolute; right: 5%; top: 50%; transform: translateY(-50%); z-index: 1; animation: floatIn 0.8s 0.3s ease both; }
+  @keyframes floatIn { from{opacity:0;transform:translateY(-40%) translateX(40px)} to{opacity:1;transform:translateY(-50%)} }
+  .phone { width: 260px; height: 520px; background: var(--navy-mid); border-radius: 36px; border: 2px solid var(--border); box-shadow: 0 40px 80px rgba(0,0,0,0.5), 0 0 0 1px rgba(255,255,255,0.05); overflow: hidden; position: relative; }
+  .phone-notch { width: 80px; height: 24px; background: var(--navy); border-radius: 0 0 16px 16px; margin: 0 auto; position: relative; z-index: 2; }
+  .phone-screen { padding: 0.5rem; }
+  .chat-msg { background: var(--navy-light); border-radius: 12px 12px 12px 2px; padding: 0.7rem 0.9rem; margin: 0.5rem 0; font-size: 0.72rem; line-height: 1.5; color: var(--cream); max-width: 85%; }
+  .chat-msg.right { background: var(--orange); margin-left: auto; border-radius: 12px 12px 2px 12px; text-align: right; }
+  .chat-msg .label { font-size: 0.6rem; color: var(--muted); margin-bottom: 0.2rem; }
+  .chat-btn-row { display: flex; gap: 0.4rem; margin: 0.4rem 0; }
+  .chat-btn { background: var(--orange-dim); border: 1px solid rgba(244,97,42,0.3); color: var(--orange-light); padding: 0.35rem 0.6rem; border-radius: 6px; font-size: 0.65rem; font-weight: 500; flex: 1; text-align: center; }
+
+  /* SECTIONS */
+  section { padding: 6rem 5%; }
+  .section-label { font-size: 0.8rem; font-weight: 600; letter-spacing: 0.1em; text-transform: uppercase; color: var(--orange); margin-bottom: 1rem; }
+  h2 { font-family: 'Syne', sans-serif; font-size: clamp(2rem, 4vw, 3rem); font-weight: 800; letter-spacing: -0.02em; line-height: 1.1; }
+  h2 em { font-style: normal; color: var(--orange); }
+
+  /* HOW IT WORKS */
+  .steps { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 1.5rem; margin-top: 4rem; }
+  .step { background: var(--navy-mid); border: 1px solid var(--border); border-radius: 16px; padding: 2rem; position: relative; overflow: hidden; transition: transform 0.2s, border-color 0.2s; }
+  .step:hover { transform: translateY(-4px); border-color: rgba(244,97,42,0.4); }
+  .step::before { content: attr(data-num); position: absolute; top: -0.5rem; right: 1rem; font-family: 'Syne', sans-serif; font-size: 5rem; font-weight: 800; color: var(--cream-dim); line-height: 1; }
+  .step-icon { font-size: 2rem; margin-bottom: 1rem; }
+  .step h3 { font-family: 'Syne', sans-serif; font-size: 1.1rem; font-weight: 700; margin-bottom: 0.5rem; }
+  .step p { font-size: 0.9rem; color: var(--muted); line-height: 1.6; }
+
+  /* FEATURES */
+  .features-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 1.5rem; margin-top: 4rem; }
+  .feature-card { background: var(--cream-dim); border: 1px solid var(--border); border-radius: 16px; padding: 2rem; transition: all 0.2s; }
+  .feature-card:hover { background: rgba(244,97,42,0.06); border-color: rgba(244,97,42,0.3); }
+  .feature-icon { width: 48px; height: 48px; background: var(--orange-dim); border-radius: 12px; display: flex; align-items: center; justify-content: center; font-size: 1.4rem; margin-bottom: 1.2rem; }
+  .feature-card h3 { font-family: 'Syne', sans-serif; font-size: 1.05rem; font-weight: 700; margin-bottom: 0.5rem; }
+  .feature-card p { font-size: 0.88rem; color: var(--muted); line-height: 1.65; }
+
+  /* PRICING */
+  .pricing-intro { color: var(--muted); margin-top: 1rem; font-size: 0.95rem; max-width: 620px; }
+  .pricing-intro strong { color: var(--cream); }
+
+  /* discount banner */
+  .promo-banner {
+    display: inline-flex; align-items: center; gap: 0.7rem;
+    background: linear-gradient(135deg, rgba(244,97,42,0.18), rgba(244,97,42,0.06));
+    border: 1px solid rgba(244,97,42,0.4);
+    border-radius: 10px; padding: 0.75rem 1.2rem;
+    margin: 1.5rem 0 2.5rem;
+    font-size: 0.88rem; line-height: 1.5;
+  }
+  .promo-banner strong { color: var(--orange-light); font-size: 1rem; }
+  .promo-tag {
+    background: var(--orange); color: var(--white);
+    font-size: 0.7rem; font-weight: 700; letter-spacing: 0.05em;
+    padding: 0.2rem 0.55rem; border-radius: 4px; white-space: nowrap;
+  }
+
+  .pricing-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+    gap: 1.5rem;
+    max-width: 1100px;
+  }
+  .pricing-card { background: var(--navy-mid); border: 1px solid var(--border); border-radius: 20px; padding: 2.5rem 2rem; position: relative; transition: all 0.2s; display: flex; flex-direction: column; }
+  .pricing-card.featured { border-color: var(--orange); background: linear-gradient(135deg, rgba(244,97,42,0.08) 0%, var(--navy-mid) 60%); }
+  .pricing-card.delivery-card { border-color: rgba(100,180,255,0.3); background: linear-gradient(135deg, rgba(100,180,255,0.05) 0%, var(--navy-mid) 60%); }
+  .pricing-card:hover { transform: translateY(-4px); }
+  .popular-tag { position: absolute; top: -1px; left: 50%; transform: translateX(-50%); background: var(--orange); color: var(--white); font-size: 0.72rem; font-weight: 700; letter-spacing: 0.05em; text-transform: uppercase; padding: 0.3rem 1rem; border-radius: 0 0 8px 8px; white-space: nowrap; }
+  .delivery-tag { position: absolute; top: -1px; left: 50%; transform: translateX(-50%); background: #3B82F6; color: var(--white); font-size: 0.72rem; font-weight: 700; letter-spacing: 0.05em; text-transform: uppercase; padding: 0.3rem 1rem; border-radius: 0 0 8px 8px; white-space: nowrap; }
+  .plan-name { font-family: 'Syne', sans-serif; font-size: 1rem; font-weight: 700; color: var(--muted); text-transform: uppercase; letter-spacing: 0.08em; margin-bottom: 1rem; }
+  .plan-setup { font-size: 0.82rem; color: var(--muted); margin-bottom: 0.3rem; }
+  .plan-price { font-family: 'Syne', sans-serif; font-size: 2.4rem; font-weight: 800; color: var(--cream); }
+  .plan-price span { font-size: 1rem; font-weight: 400; color: var(--muted); }
+  .plan-first-month { font-size: 0.78rem; color: var(--orange-light); margin-top: 0.3rem; font-style: italic; }
+  .plan-divider { border: none; border-top: 1px solid var(--border); margin: 1.5rem 0; }
+  .plan-features { list-style: none; display: flex; flex-direction: column; gap: 0.7rem; flex: 1; }
+  .plan-features li { font-size: 0.88rem; color: var(--muted); display: flex; align-items: flex-start; gap: 0.6rem; }
+  .plan-features li::before { content: '✓'; color: var(--orange); font-weight: 700; flex-shrink: 0; }
+  .plan-features li.highlight { color: var(--cream); }
+  .plan-cta { display: block; text-align: center; margin-top: 2rem; padding: 0.85rem; border-radius: 8px; font-weight: 600; font-size: 0.95rem; text-decoration: none; transition: all 0.2s; }
+  .plan-cta.outline { border: 1px solid var(--border); color: var(--cream); }
+  .plan-cta.outline:hover { border-color: var(--orange); color: var(--orange); }
+  .plan-cta.solid { background: var(--orange); color: var(--white); }
+  .plan-cta.solid:hover { background: var(--orange-light); }
+  .plan-cta.blue { background: #3B82F6; color: var(--white); }
+  .plan-cta.blue:hover { background: #60A5FA; }
+  .annual-note { color: var(--muted); margin-top: 2rem; font-size: 0.85rem; max-width: 700px; }
+  .annual-note strong { color: var(--cream); }
+  .annual-note a { color: var(--orange); text-decoration: none; }
+
+  /* WHATSAPP ADD-ON */
+  .whatsapp-addon {
+    margin-top: 3rem;
+    max-width: 1100px;
+    background: linear-gradient(135deg, rgba(37,211,102,0.08) 0%, var(--navy-mid) 55%);
+    border: 1px solid rgba(37,211,102,0.35);
+    border-radius: 20px;
+    padding: 2.5rem;
+  }
+  .addon-header { display: flex; gap: 1rem; align-items: flex-start; margin-bottom: 1.8rem; }
+  .addon-icon { font-size: 1.8rem; line-height: 1; }
+  .addon-title-row { display: flex; align-items: center; gap: 0.6rem; flex-wrap: wrap; }
+  .addon-title { font-family: 'Syne', sans-serif; font-size: 1.25rem; font-weight: 800; }
+  .addon-badge { background: #25D366; color: #06210f; font-size: 0.65rem; font-weight: 700; letter-spacing: 0.05em; padding: 0.2rem 0.55rem; border-radius: 4px; text-transform: uppercase; }
+  .addon-sub { color: var(--muted); font-size: 0.9rem; margin-top: 0.5rem; max-width: 580px; line-height: 1.6; }
+  .addon-body { display: flex; flex-wrap: wrap; gap: 2.5rem 3rem; align-items: flex-start; }
+  .addon-pricing { display: flex; gap: 2rem; flex-wrap: wrap; }
+  .addon-price-label { font-size: 0.78rem; color: var(--muted); margin-bottom: 0.4rem; }
+  .addon-price { font-family: 'Syne', sans-serif; font-size: 1.7rem; font-weight: 800; }
+  .addon-price span { font-size: 0.9rem; font-weight: 400; color: var(--muted); }
+  .addon-price.placeholder { color: #E4002B; background: #FFD60A; padding: 0.15rem 0.55rem; border-radius: 4px; display: inline-block; }
+  .addon-features { list-style: none; display: flex; flex-direction: column; gap: 0.55rem; flex: 1; min-width: 260px; }
+  .addon-features li { font-size: 0.86rem; color: var(--muted); display: flex; gap: 0.5rem; align-items: flex-start; }
+  .addon-features li::before { content: '✓'; color: #25D366; font-weight: 700; flex-shrink: 0; }
+  .addon-note { margin-top: 1.5rem; font-size: 0.8rem; color: var(--muted); }
+  .addon-note strong { color: var(--cream); }
+
+  /* TESTIMONIALS */
+  .testimonial-section { background: var(--navy-mid); }
+  .testimonial-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 1.5rem; margin-top: 4rem; }
+  .testimonial { background: var(--navy); border: 1px solid var(--border); border-radius: 16px; padding: 2rem; }
+  .testimonial p { font-size: 0.95rem; line-height: 1.7; color: var(--cream); font-style: italic; margin-bottom: 1.5rem; }
+  .testimonial-author { display: flex; align-items: center; gap: 0.8rem; }
+  .author-avatar { width: 40px; height: 40px; border-radius: 50%; background: var(--orange-dim); border: 1px solid rgba(244,97,42,0.3); display: flex; align-items: center; justify-content: center; font-size: 1.1rem; }
+  .author-name { font-weight: 600; font-size: 0.9rem; }
+  .author-role { font-size: 0.78rem; color: var(--muted); }
+
+  /* CTA BAND */
+  .cta-section { background: var(--orange); padding: 5rem 5%; text-align: center; position: relative; overflow: hidden; }
+  .cta-section::before { content: ''; position: absolute; inset: 0; background: url("data:image/svg+xml,%3Csvg width='60' height='60' viewBox='0 0 60 60' xmlns='http://www.w3.org/2000/svg'%3E%3Cg fill='none' fill-rule='evenodd'%3E%3Cg fill='%23ffffff' fill-opacity='0.05'%3E%3Cpath d='M36 34v-4h-2v4h-4v2h4v4h2v-4h4v-2h-4zm0-30V0h-2v4h-4v2h4v4h2V6h4V4h-4zM6 34v-4H4v4H0v2h4v4h2v-4h4v-2H6zM6 4V0H4v4H0v2h4v4h2V6h4V4H6z'/%3E%3C/g%3E%3C/g%3E%3C/svg%3E"); }
+  .cta-section h2 { color: var(--white); position: relative; margin-bottom: 1rem; }
+  .cta-section p { color: rgba(255,255,255,0.8); font-size: 1.1rem; max-width: 500px; margin: 0 auto 2.5rem; position: relative; }
+  .cta-buttons { display: flex; gap: 1rem; justify-content: center; flex-wrap: wrap; position: relative; }
+  .btn-white { background: var(--white); color: var(--orange); padding: 0.9rem 2rem; border-radius: 8px; font-size: 1rem; font-weight: 700; text-decoration: none; transition: all 0.2s; display: inline-flex; align-items: center; gap: 0.5rem; }
+  .btn-white:hover { transform: translateY(-2px); box-shadow: 0 8px 24px rgba(0,0,0,0.2); }
+  .btn-outline-white { background: transparent; color: var(--white); padding: 0.9rem 2rem; border-radius: 8px; font-size: 1rem; font-weight: 600; text-decoration: none; border: 2px solid rgba(255,255,255,0.6); transition: all 0.2s; display: inline-flex; align-items: center; gap: 0.5rem; }
+  .btn-outline-white:hover { border-color: var(--white); background: rgba(255,255,255,0.1); }
+
+  /* FOOTER */
+  footer { background: var(--navy); border-top: 1px solid var(--border); padding: 3rem 5%; text-align: center; }
+  .footer-logo { font-family: 'Syne', sans-serif; font-size: 1.4rem; font-weight: 800; margin-bottom: 1rem; }
+  .footer-logo span { color: var(--orange); }
+  footer p { font-size: 0.85rem; color: var(--muted); }
+  .footer-links { display: flex; gap: 2rem; justify-content: center; margin: 1.5rem 0; flex-wrap: wrap; }
+  .footer-links a { color: var(--muted); text-decoration: none; font-size: 0.85rem; transition: color 0.2s; }
+  .footer-links a:hover { color: var(--orange); }
+
+  @keyframes fadeUp { from { opacity: 0; transform: translateY(20px); } to { opacity: 1; transform: translateY(0); } }
+
+  /* RESPONSIVE */
+  @media (max-width: 768px) {
+    nav ul { display: none; }
+    .hero-visual { display: none; }
+    .hero { padding-top: 7rem; }
+    .hero-stats { gap: 2rem; flex-wrap: wrap; }
+    .pricing-grid { grid-template-columns: 1fr; }
+  }
+</style>
+</head>
+<body>
+
+<!-- NAV -->
+<nav>
+  <div class="logo">Chow<span>lin</span></div>
+  <ul>
+    <li><a href="#how">How it works</a></li>
+    <li><a href="#features">Features</a></li>
+    <li><a href="#pricing">Pricing</a></li>
+    <li><a href="#contact" class="nav-cta">Get Started</a></li>
+  </ul>
+</nav>
+
+<!-- HERO -->
+<section class="hero">
+  <div class="hero-bg"></div>
+  <div class="hero-grid"></div>
+  <div class="hero-content">
+    <div class="hero-badge">Now available across Nigeria</div>
+    <h1>Ordering made<br><em>effortless</em> for<br>restaurants & bars</h1>
+    <p class="hero-sub">Chowlin turns Telegram into a powerful ordering system. Customers scan a QR code, browse your menu, and order — no app download needed.</p>
+    <div class="hero-actions">
+      <a href="#contact" class="btn-primary">🚀 Start Free Trial</a>
+      <a href="#how" class="btn-secondary">See how it works →</a>
+    </div>
+    <div class="hero-stats">
+      <div>
+        <div class="stat-num">14</div>
+        <div class="stat-label">Day free trial</div>
+      </div>
+      <div>
+        <div class="stat-num">0</div>
+        <div class="stat-label">App downloads needed</div>
+      </div>
+      <div>
+        <div class="stat-num">24/7</div>
+        <div class="stat-label">Order automation</div>
+      </div>
+    </div>
+  </div>
+  <div class="hero-visual">
+    <div class="phone">
+      <div class="phone-notch"></div>
+      <div class="phone-screen">
+        <div class="chat-msg">
+          <div class="label">Chowlin Bot</div>
+          Welcome to <strong>Spice Garden! 🌶️</strong><br>
+          Table 5 — Dine-in<br><br>
+          Choose a category:
+        </div>
+        <div class="chat-btn-row">
+          <div class="chat-btn">🍗 Grills</div>
+          <div class="chat-btn">🍜 Pasta</div>
+        </div>
+        <div class="chat-btn-row">
+          <div class="chat-btn">🥗 Salads</div>
+          <div class="chat-btn">🍹 Drinks</div>
+        </div>
+        <div class="chat-msg" style="margin-top:0.8rem">
+          <div class="label">Chowlin Bot</div>
+          🛒 <strong>Your Cart</strong><br>
+          • 2x Suya Platter — ₦6,000<br>
+          • 1x Chapman — ₦1,500<br><br>
+          💰 Total: <strong>₦7,500</strong>
+        </div>
+        <div class="chat-msg right">✅ Confirm Order</div>
+        <div class="chat-msg" style="margin-top:0.8rem">
+          <div class="label">Chowlin Bot</div>
+          ✅ Order placed! #A3F9<br>
+          📄 Receipt sent. Your food<br>is being prepared 🍳
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- HOW IT WORKS -->
+<section id="how">
+  <div class="section-label">How it works</div>
+  <h2>From scan to kitchen<br>in <em>under 60 seconds</em></h2>
+  <div class="steps">
+    <div class="step" data-num="01">
+      <div class="step-icon">📋</div>
+      <h3>We set up your menu</h3>
+      <p>We onboard your restaurant, upload your full menu with categories and prices. Ready in 24 hours.</p>
+    </div>
+    <div class="step" data-num="02">
+      <div class="step-icon">🔲</div>
+      <h3>Place QR codes on tables</h3>
+      <p>Each table gets a unique QR code. Customers scan it and your menu opens instantly in Telegram.</p>
+    </div>
+    <div class="step" data-num="03">
+      <div class="step-icon">🛒</div>
+      <h3>Customer browses & orders</h3>
+      <p>They browse categories, add items to cart, choose payment and confirm. No app needed.</p>
+    </div>
+    <div class="step" data-num="04">
+      <div class="step-icon">🍳</div>
+      <h3>Kitchen gets notified instantly</h3>
+      <p>Your kitchen Telegram group receives the order in real time. Staff mark it ready when done.</p>
+    </div>
+    <div class="step" data-num="05">
+      <div class="step-icon">📊</div>
+      <h3>You get daily reports</h3>
+      <p>Every evening, your manager receives a full sales report — revenue, top items, payment breakdown.</p>
+    </div>
+  </div>
+</section>
+
+<!-- FEATURES -->
+<section id="features" style="background: var(--navy-mid);">
+  <div class="section-label">Features</div>
+  <h2>Everything your restaurant<br>needs to <em>run smoothly</em></h2>
+  <div class="features-grid">
+    <div class="feature-card">
+      <div class="feature-icon">📲</div>
+      <h3>No App Download</h3>
+      <p>Customers order through Telegram which they already use daily. Zero friction, instant adoption.</p>
+    </div>
+    <div class="feature-card">
+      <div class="feature-icon">🔲</div>
+      <h3>QR Code Per Table</h3>
+      <p>Each table has its own QR code. Orders are linked to the right table automatically.</p>
+    </div>
+    <div class="feature-card">
+      <div class="feature-icon">🚗</div>
+      <h3>Delivery & Pickup</h3>
+      <p>Accept delivery and pickup orders too. Customers share their address or drop a location pin.</p>
+    </div>
+    <div class="feature-card">
+      <div class="feature-icon">💳</div>
+      <h3>Multiple Payment Options</h3>
+      <p>Cash, bank transfer with proof upload, or pay on delivery. Fits how Nigerians actually pay.</p>
+    </div>
+    <div class="feature-card">
+      <div class="feature-icon">📄</div>
+      <h3>Auto PDF Receipts</h3>
+      <p>Customers receive a professional PDF receipt on Telegram the moment their order is confirmed.</p>
+    </div>
+    <div class="feature-card">
+      <div class="feature-icon">📊</div>
+      <h3>Daily & Weekly Reports</h3>
+      <p>Managers receive automated sales reports with revenue, top items, and payment breakdowns.</p>
+    </div>
+    <div class="feature-card">
+      <div class="feature-icon">🍽️</div>
+      <h3>Live Menu Management</h3>
+      <p>Mark items as unavailable from the kitchen Telegram group in real time. No dashboard login needed.</p>
+    </div>
+    <div class="feature-card">
+      <div class="feature-icon">🔄</div>
+      <h3>Reorder in One Tap</h3>
+      <p>Returning customers can reorder their favourite items from their order history instantly.</p>
+    </div>
+    <div class="feature-card">
+      <div class="feature-icon">🔔</div>
+      <h3>Real-time Notifications</h3>
+      <p>Customers get notified when their order is ready. No shouting across the restaurant.</p>
+    </div>
+    <div class="feature-card">
+      <div class="feature-icon">📦</div>
+      <h3>Inventory Tracking</h3>
+      <p>Track stock levels per menu item. Get automatic low-stock alerts to your kitchen and manager before you run out. Kitchen can restock directly from Telegram.</p>
+    </div>
+    <div class="feature-card">
+      <div class="feature-icon">💳</div>
+      <h3>Card Payments via Paystack</h3>
+      <p>Accept card, USSD and online bank transfers through Paystack. Funds settle directly to the restaurant's account — no manual disbursement needed. Available on Growth and above.</p>
+    </div>
+    <div class="feature-card">
+      <div class="feature-icon">🚚</div>
+      <h3>Delivery Zones & Fees</h3>
+      <p>Set flat delivery fees or configure per-zone pricing. Customers pick their area at checkout and the fee is added to their total automatically.</p>
+    </div>
+    <div class="feature-card">
+      <div class="feature-icon">🤖</div>
+      <h3>Your Own Branded Bot</h3>
+      <p>Delivery-only vendors get a dedicated Telegram bot in their name. Customers search for you directly — no QR code needed.</p>
+    </div>
+    <div class="feature-card">
+      <div class="feature-icon">🏢</div>
+      <h3>Multi-Section Venues</h3>
+      <p>Run a restaurant, bar, and club under one account. Each section has its own QR codes and menu filter.</p>
+    </div>
+    <div class="feature-card">
+      <div class="feature-icon">🗓️</div>
+      <h3>Event & Night Mode Menus</h3>
+      <p>Toggle different menus for different occasions — switched in seconds from the kitchen group.</p>
+    </div>
+  </div>
+</section>
+
+<!-- PRICING -->
+<section id="pricing">
+  <div class="section-label">Pricing</div>
+  <h2>Simple pricing,<br><em>no surprises</em></h2>
+
+  <div class="promo-banner">
+    <span class="promo-tag">LIMITED OFFER</span>
+    <div>
+      <strong>50% off your first monthly subscription</strong> on any plan.<br>
+      <span style="color:var(--muted); font-size:0.83rem;">The setup fee is paid in full at onboarding. Your first month's subscription is then billed at half price. Full rate applies from month two.</span>
+    </div>
+  </div>
+
+  <p class="pricing-intro">Setup fee covers full onboarding, menu upload, QR code production, and staff training. No hidden charges.</p>
+
+  <div class="pricing-grid" style="margin-top: 2.5rem;">
+
+    <!-- STARTER -->
+    <div class="pricing-card">
+      <div class="plan-name">Starter</div>
+      <div class="plan-setup">₦50,000 setup fee</div>
+      <div class="plan-price">₦20,000 <span>/ month</span></div>
+      <div class="plan-first-month">First month: ₦10,000 — then ₦20,000</div>
+      <hr class="plan-divider">
+      <ul class="plan-features">
+        <li class="highlight">Ideal for small restaurants &amp; cafés</li>
+        <li>QR code ordering (up to 10 tables)</li>
+        <li>Kitchen Telegram notifications</li>
+        <li>Cash &amp; bank transfer payments</li>
+        <li>PDF receipts</li>
+        <li>Daily sales reports</li>
+      </ul>
+      <a href="https://wa.me/08066644210?text=Hi%2C%20I%27m%20interested%20in%20the%20Chowlin%20Starter%20plan" class="plan-cta outline">Get Started</a>
+    </div>
+
+    <!-- DELIVERY BOT -->
+    <div class="pricing-card delivery-card">
+      <div class="delivery-tag">🚀 Online Vendors</div>
+      <div class="plan-name">Delivery Bot</div>
+      <div class="plan-setup">₦60,000 setup fee</div>
+      <div class="plan-price">₦25,000 <span>/ month</span></div>
+      <div class="plan-first-month">First month: ₦12,500 — then ₦25,000</div>
+      <hr class="plan-divider">
+      <ul class="plan-features">
+        <li class="highlight">For home chefs, cloud kitchens & online food vendors</li>
+        <li>Your own branded Telegram bot</li>
+        <li>Customers find you by name — no QR needed</li>
+        <li>Delivery address collection (text or location pin)</li>
+        <li>Delivery fee configuration by zone</li>
+        <li>Kitchen Telegram notifications</li>
+        <li>Cash, bank transfer &amp; pay on delivery</li>
+        <li>PDF receipts</li>
+        <li>Daily sales reports</li>
+        <li>Pickup orders available on request</li>
+      </ul>
+      <a href="https://wa.me/08066644210?text=Hi%2C%20I%27m%20interested%20in%20the%20Chowlin%20Delivery%20Bot%20plan" class="plan-cta blue">Get Started</a>
+    </div>
+
+    <!-- GROWTH -->
+    <div class="pricing-card featured">
+      <div class="popular-tag">Most Popular</div>
+      <div class="plan-name">Growth</div>
+      <div class="plan-setup">₦100,000 setup fee</div>
+      <div class="plan-price">₦35,000 <span>/ month</span></div>
+      <div class="plan-first-month">First month: ₦17,500 — then ₦35,000</div>
+      <hr class="plan-divider">
+      <ul class="plan-features">
+        <li class="highlight">For busy restaurants with dine-in &amp; delivery</li>
+        <li>Everything in Starter</li>
+        <li>Unlimited tables</li>
+        <li>Delivery &amp; pickup orders</li>
+        <li>Delivery zones &amp; fee management</li>
+        <li>Weekly reports</li>
+        <li>Menu management from kitchen</li>
+        <li>Reorder feature for customers</li>
+        <li>Inventory tracking &amp; low-stock alerts</li>
+        <li>Priority support</li>
+      </ul>
+      <a href="https://wa.me/08066644210?text=Hi%2C%20I%27m%20interested%20in%20the%20Chowlin%20Growth%20plan" class="plan-cta solid">Get Started</a>
+    </div>
+
+    <!-- ENTERPRISE -->
+    <div class="pricing-card">
+      <div class="plan-name">Enterprise</div>
+      <div class="plan-setup">From ₦200,000 setup fee</div>
+      <div class="plan-price">From ₦80,000 <span>/ month</span></div>
+      <div class="plan-first-month">First month: from ₦40,000 — then full rate</div>
+      <hr class="plan-divider">
+      <ul class="plan-features">
+        <li class="highlight">Multi-venue, multi-section &amp; high-volume operations</li>
+        <li>Everything in Growth</li>
+        <li>Multiple branches under one account</li>
+        <li>Custom menus per section or event type</li>
+        <li>Club / event night menu switching</li>
+        <li>Dedicated support line</li>
+        <li>Monthly business review</li>
+        <li>Custom feature development available</li>
+      </ul>
+      <a href="https://wa.me/08066644210?text=Hi%2C%20I%27d%20like%20to%20discuss%20the%20Chowlin%20Enterprise%20plan" class="plan-cta outline">Contact Us</a>
+    </div>
+
+  </div>
+
+  <p class="annual-note" style="margin-top: 2.5rem;">
+    💡 <strong>Annual payment available</strong> — pay upfront and save 2 months free.<br>
+    Starter: ₦200,000/yr &nbsp;·&nbsp; Delivery Bot: ₦250,000/yr &nbsp;·&nbsp; Growth: ₦350,000/yr &nbsp;·&nbsp; Enterprise: custom quote.<br>
+    <a href="#contact">Talk to us about annual pricing →</a>
+  </p>
+
+  <!-- WHATSAPP ADD-ON -->
+  <div class="whatsapp-addon">
+    <div class="addon-header">
+      <div class="addon-icon">💬</div>
+      <div>
+        <div class="addon-title-row">
+          <div class="addon-title">WhatsApp Ordering</div>
+          <span class="addon-badge">Add-on</span>
+        </div>
+        <p class="addon-sub">Let customers order on WhatsApp too — same kitchen, same reports, one more channel. Available as an add-on to Delivery Bot, Growth, and Enterprise plans.</p>
+      </div>
+    </div>
+    <div class="addon-body">
+      <div class="addon-pricing">
+        <div>
+          <div class="addon-price-label">Setup add-on</div>
+          <div class="addon-price placeholder">₦30,000</div>
+        </div>
+        <div>
+          <div class="addon-price-label">Monthly add-on</div>
+          <div class="addon-price placeholder">₦12,000 <span>/ month</span></div>
+        </div>
+      </div>
+      <ul class="addon-features">
+        <li>Customers order via your WhatsApp catalog — no app, no QR</li>
+        <li>Delivery address by text or shared location pin</li>
+        <li>Delivery zones &amp; fees, same as Telegram</li>
+        <li>Cash, bank transfer, pay on delivery &amp; Paystack checkout</li>
+        <li>Order status, cancel, history &amp; reorder on WhatsApp</li>
+        <li>Kitchen still gets every order on Telegram — no new dashboard to learn</li>
+      </ul>
+    </div>
+    <p class="addon-note">Requires Delivery Bot tier or above (WhatsApp ordering needs delivery/zone setup already included there). <strong>Transactional only</strong> — order updates and receipts, never automated marketing blasts to your customers' WhatsApp.</p>
+  </div>
+</section>
+
+<!-- TESTIMONIALS -->
+<section class="testimonial-section">
+  <div class="section-label">Early feedback</div>
+  <h2>What restaurant owners<br>are <em>saying</em></h2>
+  <div class="testimonial-grid">
+    <div class="testimonial">
+      <p>"We used to miss orders during busy hours. With Chowlin, every order comes straight to the kitchen on Telegram. Our staff love it."</p>
+      <div class="testimonial-author">
+        <div class="author-avatar">👨‍🍳</div>
+        <div>
+          <div class="author-name">Emeka O.</div>
+          <div class="author-role">Owner, Spice Garden — Lagos</div>
+        </div>
+      </div>
+    </div>
+    <div class="testimonial">
+      <p>"The daily report at night is my favourite part. I wake up and already know how the previous day went. Very professional."</p>
+      <div class="testimonial-author">
+        <div class="author-avatar">👩‍💼</div>
+        <div>
+          <div class="author-name">Amina B.</div>
+          <div class="author-role">Manager, The Junction Bar — Abuja</div>
+        </div>
+      </div>
+    </div>
+    <div class="testimonial">
+      <p>"I sell from home and my customers find my bot on Telegram. Orders go straight to my phone. No app, no marketplace commission. Best decision I made."</p>
+      <div class="testimonial-author">
+        <div class="author-avatar">👩‍🍳</div>
+        <div>
+          <div class="author-name">Fatima K.</div>
+          <div class="author-role">Home chef &amp; online food vendor — Abuja</div>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- CTA BAND -->
+<section class="cta-section" id="contact">
+  <h2>Ready to modernise<br>your restaurant?</h2>
+  <p>First month at half price. Full onboarding, menu setup, and QR codes included. Live in 24 hours.</p>
+  <div class="cta-buttons">
+    <a href="https://wa.me/08066644210?text=Hi%2C%20I%20want%20to%20try%20Chowlin%20for%20my%20restaurant" class="btn-white">💬 WhatsApp Us</a>
+    <a href="mailto:hello@petbell.com.ng" class="btn-outline-white">✉️ Send an Email</a>
+  </div>
+</section>
+
+<!-- FOOTER -->
+<footer>
+  <div class="footer-logo">Chow<span>lin</span></div>
+  <div class="footer-links">
+    <a href="#how">How it works</a>
+    <a href="#features">Features</a>
+    <a href="#pricing">Pricing</a>
+    <a href="/terms">Terms of Use</a>
+    <a href="/delivery-policy">Delivery Policy</a>
+    <a href="/refund-policy">Refund Policy</a>
+    <a href="https://wa.me/08066644210">WhatsApp</a>
+    <a href="mailto:hello@petbell.com.ng">Email</a>
+  </div>
+  <p>© 2026 Chowlin — Telegram food ordering for restaurants & bars across Nigeria.<br>
+  <span style="font-size:0.78rem; opacity:0.6;">A product of <a href="https://petbell.com.ng" style="color:var(--orange); text-decoration:none;">PETBELL Integrated Services</a></span></p>
+</footer>
+
+</body>
+</html>
