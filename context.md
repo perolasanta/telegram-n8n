@@ -55,6 +55,7 @@ On startup the service creates the shared outbound HTTP clients, logs a single w
 | File | Responsibility |
 |---|---|
 | `bot.py` | Shared Supabase client, aiogram dispatcher, Telegram customer flow, kitchen actions, inventory, payment, Paystack helpers, reports, and delivery-bot support. This is the largest and most coupled module. |
+| `staff_guard.py` | Cached staff-id lookup, staff-context middleware, and the staff command/callback allow lists that keep staff out of the customer ordering flow. |
 | `main.py` | FastAPI lifecycle, webhook endpoints, scheduler, Paystack webhook handling. |
 | `whatsapp.py` | WhatsApp webhook parsing, catalog-cart conversion, address collection, payments, proof download, and kitchen handoff. |
 | `whatsapp_state.py` | `WhatsAppState`, an async-shaped FSM adapter backed by `whatsapp_sessions`. |
@@ -153,6 +154,16 @@ The base tables predate the migration folder. The following is the application-l
 | `customer` | `pcheck_`, `tcx_`, `tcy_`, `reorder_` (order-tied cart/payment/cancellation callbacks) | `callback.from_user.id == orders.telegram_user_id` |
 
 Callbacks without an order or payment reference are deliberately untouched: customer browsing/cart/payment-choice callbacks (`order_type_*`, `address_*`, `main_menu`, `cat_`, `item_`, `qty_`, `custom_`, `view_cart`, `clear_cart`, `confirm_order`, `zone_`, `mod_*`, `modqty_*`, `tcn`, `pay_*`) and staff menu controls (`rsi_`, `kmc_`, `kmt_`, `kmb_`, `kmadm_`, `toggle_mod_opt:`, `noop`). The earlier generic `psrefund_` handler remains manager-authorized; see the Late payment and Stock conflict sections below for the newer single-use alerts. WhatsApp bank-transfer proof conflicts are still notification-only (`send_stock_conflict_to_kitchen()` posts the proof and shortages to the kitchen and tells the customer to keep the receipt, without creating an order); the decision buttons described below apply to confirmed Paystack orders.
+
+### Staff guard
+
+`staff_guard.py` keeps staff out of the customer ordering flow. Staff ids are the Telegram ids in `restaurants.kitchen_chat_id`, `restaurants.manager_telegram_id` and `restaurants.dispatch_group_id` across all tenants. One `restaurants` select collects all three columns in an `asyncio.to_thread` call and the result is cached in-process for 60 seconds; on a Supabase error the warning is logged and the last cached set (empty on a first-call failure) keeps being used. `is_staff(supabase, chat_id=None, user_id=None)` is the shared lookup, also used by the customer-message send sites.
+
+A non-private chat (group/supergroup) is always staff context, as is a private chat from a known staff user id. `StaffGuardMiddleware` is registered as an outer middleware on both `dp.message` and `dp.callback_query` in `bot.py` right after the shared Supabase client is created. The shared bot and every dedicated delivery bot feed this same `Dispatcher` (`/webhook` and `/webhook/delivery/{restaurant_id}`), so the delivery bots need no separate registration.
+
+In staff context everything is silently dropped unless it is: a staff command (`/pending`, `/board`, `/order`, `/menu`, `/restock`, `/daily_report`, `/weekly_report`, `/monthly_report`, `/register_manager`, `/set_manager`, `/activate`, `/set_delivery_fee`, `/add_zone`, `/set_pod`, `/set_branding`, `/set_whatsapp_addon`; the `/cmd@botname` form is accepted), a callback whose data starts with a staff prefix (`confirm_pay_`, `reject_pay_`, `preparing_`, `ready_`, `dispatch_`, `delivered_`, `orderpick_`, `psaccept_`, `psmrefund_`, `psrefund_`, `pslaterefund_`, `pslatedismiss_`, `psfulfil_`, `psfullrefund_`, `rsi_`, `kmc_`, `kmt_`, `kmadm_`, `kmb_`, `toggle_mod_opt:`, `noop`), or a message in the staff FSM state `OrderStates.waiting_for_restock_quantity`. Dropped callbacks are answered once with no text so Telegram stops the spinner; dropped messages get no reply. Customer cart/order callbacks are deliberately not allow-listed. `/register_manager` and `/set_manager` are standalone commands and do not depend on a `/start` payload.
+
+Customer-facing Telegram messages to staff ids are suppressed at the send sites too: `notify_order_customer()` and receipt sending (`send_receipt_to_customer()` via `send_order_receipt()` and `try_send_receipt_after_order()`) log at INFO and return without raising when the target `telegram_user_id` is staff. The Paystack webhook receipt steps in `main.py` apply the same skip. Kitchen notifications and dispatch alerts are unchanged.
 
 ### Check payment (Telegram, shared and delivery bots)
 
@@ -457,6 +468,7 @@ Paystack requires an email address. For WhatsApp orders, use the documented dete
 - `orders.order_status` may have a CHECK constraint that does not include `'delivered'`. Verify and update the constraint before deploying the rider delivery flow to production (see migration 011 note).
 - `whatsapp_processed_messages` rows are safe to prune after ~30 days. No automatic cleanup job is implemented; add one if message volume warrants it.
 - `restaurants.dispatch_group_id` must be set manually per tenant to enable the rider dispatch flow. There is no admin command to set it; update the column directly in Supabase.
+- Staff phone numbers on WhatsApp are not blocked: WhatsApp messages use phone numbers rather than Telegram ids and that behaviour is unchanged. When adding a new staff command or callback prefix, add it to the allow lists in `staff_guard.py` (`STAFF_COMMANDS` / `STAFF_CALLBACK_PREFIXES`), otherwise staff-context updates that use it will be dropped.
 
 ## Change checklist
 
