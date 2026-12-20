@@ -41,7 +41,7 @@ from paystack_transfer import (
     payment_insert_rows,
     transfer_customer_wording,
 )
-from staff_guard import StaffGuardMiddleware
+from staff_guard import StaffGuardMiddleware, is_staff
 
 router = Router()
 load_dotenv()
@@ -2092,6 +2092,12 @@ async def get_cart_summary(user_id: int, restaurant_id: str):
 
 async def send_receipt_to_customer(bot: Bot, user_id: int, order_id: str, *, release: bool = False, restaurant_id: str | None = None):
     """Generate and send PDF receipt to customer"""
+    if await is_staff(supabase, user_id=user_id):
+        logging.info(
+            "Skipping receipt for staff telegram_user_id=%s order_id=%s",
+            user_id, order_id,
+        )
+        return False
     try:
         # Get order details
         if not restaurant_id:
@@ -2174,6 +2180,12 @@ async def send_order_receipt(bot: Bot, order: dict, order_id: str, *, release: b
 
     user_id = order.get("telegram_user_id")
     if not user_id:
+        return False
+    if await is_staff(supabase, user_id=user_id):
+        logging.info(
+            "Skipping receipt for staff telegram_user_id=%s order_id=%s",
+            user_id, order_id,
+        )
         return False
     return await send_receipt_to_customer(bot, user_id, order_id, release=release, restaurant_id=order.get("restaurant_id"))
 
@@ -4239,7 +4251,14 @@ async def notify_order_customer(bot: Bot, order: dict, message: str) -> None:
         from whatsapp import send_text
         await send_text(phone_number_id, token, contact, message + "\n\nReply MENU for options.")
     elif order.get("telegram_user_id"):
-        await bot.send_message(order["telegram_user_id"], message)
+        user_id = order["telegram_user_id"]
+        if await is_staff(supabase, user_id=user_id):
+            logging.info(
+                "Skipping customer notification for staff telegram_user_id=%s order_id=%s",
+                user_id, order.get("id"),
+            )
+            return
+        await bot.send_message(user_id, message)
     else:
         raise ValueError("Customer notification details are missing for this order")
 

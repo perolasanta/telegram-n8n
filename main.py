@@ -14,6 +14,7 @@ from bot import (
     send_restock_alert,
     notify_order_customer,
     send_order_receipt,
+    is_staff,
     tg_escape,
     is_subscription_active,
     cancel_pending_order,
@@ -880,9 +881,16 @@ async def run_post_confirmation_flow(order_id: str, reference: str | None = None
         f"✅ Your payment for order #{str(order_id).replace('-', '')[:4].upper()} has been confirmed. "
         "Your order has been sent to the kitchen. 🍳",
     )
-    await _post_confirm_step(
-        "receipt", order_id, ref, send_order_receipt, target_bot, order_data, order_id,
-    )
+    telegram_id = order_data.get("telegram_user_id")
+    if telegram_id and await is_staff(supabase, user_id=telegram_id):
+        logger.info(
+            "Skipping Paystack receipt for staff telegram_user_id=%s order_id=%s",
+            telegram_id, order_id,
+        )
+    else:
+        await _post_confirm_step(
+            "receipt", order_id, ref, send_order_receipt, target_bot, order_data, order_id,
+        )
     await _post_confirm_step(
         "board_refresh", order_id, ref, refresh_kitchen_order_board, target_bot, restaurant_id,
     )
@@ -1178,7 +1186,14 @@ async def accept_paystack_mismatch(reference: str) -> dict:
         low_stock_items = await deduct_inventory_for_order(order_id)
         await send_restock_alert(target_bot, payment["restaurant_id"], kitchen, low_stock_items)
         await notify_order_customer(target_bot, order, build_order_status_text(order, {"status": "confirmed"}, order.get("order_channel") or "telegram"))
-        await send_order_receipt(target_bot, order, order_id)
+        telegram_id = order.get("telegram_user_id")
+        if telegram_id and await is_staff(supabase, user_id=telegram_id):
+            logger.info(
+                "Skipping Paystack review receipt for staff telegram_user_id=%s order_id=%s",
+                telegram_id, order_id,
+            )
+        else:
+            await send_order_receipt(target_bot, order, order_id)
     except Exception:
         logger.exception("Post-review confirmation work failed order_id=%s", order_id)
     return {"status": "ok", "order_id": order_id}
