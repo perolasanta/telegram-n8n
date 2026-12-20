@@ -41,6 +41,7 @@ from paystack_transfer import (
     payment_insert_rows,
     transfer_customer_wording,
 )
+from staff_guard import StaffGuardMiddleware
 
 router = Router()
 load_dotenv()
@@ -71,6 +72,13 @@ dp.include_router(router)
 
 # Supabase client
 supabase: Client = create_client(SUPABASE_URL, SUPABASE_SERVICE_KEY)
+
+# Staff guard: dropped staff messages/callbacks never reach customer handlers.
+# The shared bot and every dedicated delivery bot feed this same Dispatcher, so
+# one registration covers /webhook and /webhook/delivery/{restaurant_id}.
+_staff_guard = StaffGuardMiddleware(supabase)
+dp.message.outer_middleware.register(_staff_guard)
+dp.callback_query.outer_middleware.register(_staff_guard)
 
 
 # ========== OPTIONAL-SCHEMA TOLERANCE ==========
