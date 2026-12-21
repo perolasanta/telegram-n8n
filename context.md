@@ -423,8 +423,8 @@ To run the same blocking checks locally (use the installed runtime dependencies 
 export TOKEN=123456:TEST_TOKEN SUPABASE_URL=https://example.supabase.co \
   SUPABASE_SERVICE_KEY=test-service-key PAYSTACK_SECRET_KEY=test-paystack-secret \
   WHATSAPP_VERIFY_TOKEN=test-verify-token
-python -m compileall -q main.py bot.py reports.py receipt_generator.py whatsapp.py whatsapp_state.py paystack_transfer.py http_clients.py scripts
-output=$(python -m pyflakes main.py bot.py reports.py receipt_generator.py whatsapp.py whatsapp_state.py paystack_transfer.py http_clients.py scripts 2>&1 || true)
+python -m compileall -q main.py bot.py staff_guard.py command_menus.py reports.py receipt_generator.py whatsapp.py whatsapp_state.py paystack_transfer.py http_clients.py scripts
+output=$(python -m pyflakes main.py bot.py staff_guard.py command_menus.py reports.py receipt_generator.py whatsapp.py whatsapp_state.py paystack_transfer.py http_clients.py scripts 2>&1 || true)
 printf '%s\n' "$output"
 printf '%s\n' "$output" | grep -q 'undefined name' && exit 1
 python -m pytest -q tests
