@@ -56,6 +56,7 @@ On startup the service creates the shared outbound HTTP clients, logs a single w
 |---|---|
 | `bot.py` | Shared Supabase client, aiogram dispatcher, Telegram customer flow, kitchen actions, inventory, payment, Paystack helpers, reports, and delivery-bot support. This is the largest and most coupled module. |
 | `staff_guard.py` | Cached staff-id lookup, staff-context middleware, and the staff command/callback allow lists that keep staff out of the customer ordering flow. |
+| `command_menus.py` | Pure per-role command-list builders, a chat/role menu plan, and the `apply_command_menus()` calls that push those scopes to each bot token. |
 | `main.py` | FastAPI lifecycle, webhook endpoints, scheduler, Paystack webhook handling. |
 | `whatsapp.py` | WhatsApp webhook parsing, catalog-cart conversion, address collection, payments, proof download, and kitchen handoff. |
 | `whatsapp_state.py` | `WhatsAppState`, an async-shaped FSM adapter backed by `whatsapp_sessions`. |
@@ -165,7 +166,17 @@ In staff context everything is silently dropped unless it is: a staff command (`
 
 Customer-facing Telegram messages to staff ids are suppressed at the send sites too: `notify_order_customer()` and receipt sending (`send_receipt_to_customer()` via `send_order_receipt()` and `try_send_receipt_after_order()`) log at INFO and return without raising when the target `telegram_user_id` is staff. The Paystack webhook receipt steps in `main.py` apply the same skip. Kitchen notifications and dispatch alerts are unchanged.
 
-Drops are still silent to the user but diagnosable in the logs: every dropped Message or CallbackQuery emits one INFO line `STAFF_GUARD drop kind=<message|callback> chat_id=<id> chat_type=<type> user_id=<id> reason=<group_chat|staff_user|staff_chat_id|not_allowed_command|not_allowed_callback> data=<command name or callback data, max 40 chars>`. `reason` names the precise trigger (the staff-context condition when there is no command/callback data, otherwise the allow-list failure); message bodies are never logged. Each successful staff-id refresh logs `STAFF_GUARD refreshed count=<number of ids>` without the id values. Null, blank, whitespace-only and zero ids are ignored on both the refresh and comparison sides, and in a private chat (where `chat.id == from_user.id`) a matching id is attributed to the staff user rather than a staff chat id, so a normal customer is not misclassified.
+Drops are still silent to the user but diagnosable in the logs: every dropped Message or CallbackQuery emits one INFO line `STAFF_GUARD drop kind=<message|callback> chat_id=<id> chat_type=<type> user_id=<id> reason=<group_chat|staff_user|staff_chat_id|not_allowed_command|not_allowed_callback> data=<command name or callback data, max 40 chars>`. `reason` names the precise trigger (the staff-context condition when there is no command/callback data, otherwise the allow-list failure); message bodies are never logged. Each successful staff-id refresh logs `STAFF_GUARD refreshed count=<number of ids>` at DEBUG (the `drop` line stays at INFO) without the id values. Null, blank, whitespace-only and zero ids are ignored on both the refresh and comparison sides, and in a private chat (where `chat.id == from_user.id`) a matching id is attributed to the staff user rather than a staff chat id, so a normal customer is not misclassified.
+
+### Command menus
+
+`command_menus.py` gives each role its own Telegram command list; it is cosmetic only, because `staff_guard.py` still enforces who may run a command. Menus are **per bot token**: `main.on_startup()` applies them in `asyncio.create_task()` calls to the shared bot and to every dedicated delivery bot in `delivery_bots`, and `POST /admin/reload-delivery-bots` applies them to each newly loaded bot. A successful `/register_manager` or `/set_manager` triggers a targeted refresh for that restaurant on the shared bot and its delivery bot. Null, blank and zero ids are skipped. Every Telegram call goes through `call_with_retry_after()` with its own try/except: a failure logs one WARNING with chat id and exception type and is otherwise ignored, so rate limits or a manager who never started the bot cannot break startup.
+
+- Customer: `BotCommandScopeAllPrivateChats` with only `/start`, `/cancel`, `/history`, `/status`, `/cancel_order`. The `BotCommandScopeDefault` and `BotCommandScopeAllGroupChats` lists are deleted so groups never inherit customer commands.
+- Kitchen: `BotCommandScopeChat(chat_id=kitchen_chat_id)` with `/board`, `/menu`, `/order`, `/pending`, `/restock`.
+- Manager: `BotCommandScopeChat(chat_id=manager_telegram_id)` with `/daily_report`, `/weekly_report`, `/monthly_report`, `/order`, `/pending`, `/register_manager`.
+- Admin: `BotCommandScopeChat(chat_id=ADMIN_TELEGRAM_ID)` with `/activate`, `/add_zone`, `/set_branding`, `/set_delivery_fee`, `/set_manager`, `/set_pod`, `/set_whatsapp_addon`; when the admin id is also a manager, the menu is the union of the admin and manager lists. `/set_delivery_fee` and `/add_zone` are admin-only in their handlers (they check `ADMIN_TELEGRAM_ID`), despite older notes calling them kitchen commands.
+- Dispatch group: no commands. `dispatch_group_id` gets no menu; any stale chat-scoped list there is removed with `delete_my_commands(scope=BotCommandScopeChat(...))`.
 
 ### Check payment (Telegram, shared and delivery bots)
 
@@ -470,7 +481,7 @@ Paystack requires an email address. For WhatsApp orders, use the documented dete
 - `orders.order_status` may have a CHECK constraint that does not include `'delivered'`. Verify and update the constraint before deploying the rider delivery flow to production (see migration 011 note).
 - `whatsapp_processed_messages` rows are safe to prune after ~30 days. No automatic cleanup job is implemented; add one if message volume warrants it.
 - `restaurants.dispatch_group_id` must be set manually per tenant to enable the rider dispatch flow. There is no admin command to set it; update the column directly in Supabase.
-- Staff phone numbers on WhatsApp are not blocked: WhatsApp messages use phone numbers rather than Telegram ids and that behaviour is unchanged. When adding a new staff command or callback prefix, add it to the allow lists in `staff_guard.py` (`STAFF_COMMANDS` / `STAFF_CALLBACK_PREFIXES`), otherwise staff-context updates that use it will be dropped.
+- Staff phone numbers on WhatsApp are not blocked: WhatsApp messages use phone numbers rather than Telegram ids and that behaviour is unchanged. When adding a new staff command or callback prefix, add it to the allow lists in `staff_guard.py` (`STAFF_COMMANDS` / `STAFF_CALLBACK_PREFIXES`), otherwise staff-context updates that use it will be dropped. A new command must be added both to `staff_guard.STAFF_COMMANDS` and to the right menu builder in `command_menus.py` (or the customer list for a customer command), or it will be hidden from the role that uses it.
 
 ## Change checklist
 
