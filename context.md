@@ -165,6 +165,8 @@ In staff context everything is silently dropped unless it is: a staff command (`
 
 Customer-facing Telegram messages to staff ids are suppressed at the send sites too: `notify_order_customer()` and receipt sending (`send_receipt_to_customer()` via `send_order_receipt()` and `try_send_receipt_after_order()`) log at INFO and return without raising when the target `telegram_user_id` is staff. The Paystack webhook receipt steps in `main.py` apply the same skip. Kitchen notifications and dispatch alerts are unchanged.
 
+Drops are still silent to the user but diagnosable in the logs: every dropped Message or CallbackQuery emits one INFO line `STAFF_GUARD drop kind=<message|callback> chat_id=<id> chat_type=<type> user_id=<id> reason=<group_chat|staff_user|staff_chat_id|not_allowed_command|not_allowed_callback> data=<command name or callback data, max 40 chars>`. `reason` names the precise trigger (the staff-context condition when there is no command/callback data, otherwise the allow-list failure); message bodies are never logged. Each successful staff-id refresh logs `STAFF_GUARD refreshed count=<number of ids>` without the id values. Null, blank, whitespace-only and zero ids are ignored on both the refresh and comparison sides, and in a private chat (where `chat.id == from_user.id`) a matching id is attributed to the staff user rather than a staff chat id, so a normal customer is not misclassified.
+
 ### Check payment (Telegram, shared and delivery bots)
 
 `check_instant_transfer()` in `bot.py` is the single `pcheck_` handler. Both
