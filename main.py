@@ -44,6 +44,7 @@ from decimal import Decimal
 from reports import generate_daily_report_for_window, generate_weekly_report, get_daily_report_window
 from whatsapp import handle_whatsapp_webhook, is_whatsapp_addon_active, make_table_token, resync_catalog_availability
 from paystack_transfer import build_order_status_text, paystack_fee, transfer_customer_wording
+from command_menus import apply_command_menus
 
 import httpx
 import http_clients
@@ -1372,6 +1373,8 @@ async def reload_delivery_bots(request: Request):
             delivery_bots[rid] = new_bot
             await new_bot.set_webhook(f"{FASTAPI_WEBHOOK_URL}/webhook/delivery/{rid}", **_webhook_secret_kwargs())
             logger.info(f"Registered new delivery bot for restaurant {rid}")
+            # Menus are per token: the freshly loaded bot needs its own copy.
+            asyncio.create_task(apply_command_menus(new_bot))
 
     removed = [rid for rid in delivery_bots if rid not in new_ids]
     for rid in removed:
@@ -1431,6 +1434,12 @@ async def on_startup():
     for restaurant_id, dbot in delivery_bots.items():
         await dbot.set_webhook(f"{FASTAPI_WEBHOOK_URL}/webhook/delivery/{restaurant_id}", **_webhook_secret_kwargs())
         logger.info(f"Delivery bot webhook set for restaurant {restaurant_id}")
+    # Command menus are cosmetic and make many Telegram calls: run them in the
+    # background so a slow API never delays webhook startup. Each bot token has
+    # its own command list, including every dedicated delivery bot.
+    asyncio.create_task(apply_command_menus(bot))
+    for dbot in delivery_bots.values():
+        asyncio.create_task(apply_command_menus(dbot))
     print (f"Webhook set to {FASTAPI_WEBHOOK_URL}/webhook")
     # Report a schema that lags behind the deployed code without holding startup.
     asyncio.create_task(check_recent_migration_columns(supabase))

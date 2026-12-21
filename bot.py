@@ -5053,6 +5053,10 @@ async def register_manager(message: types.Message):
             f"/weekly_report - Get this week's report\n"
             f"/monthly_report - Get last 30 days report"
         )
+        # Menu refresh is cosmetic and must not delay the reply.
+        from command_menus import refresh_menus_for_restaurant
+
+        asyncio.create_task(refresh_menus_for_restaurant(existing.data[0]["id"]))
         return
     
     await message.answer(
@@ -5103,6 +5107,10 @@ async def set_manager(message: types.Message):
                 f"Restaurant: {tg_escape(result.data[0]['name'])}\n"
                 f"Manager Telegram ID: {manager_telegram_id}"
             )
+            # Refresh only the restaurant whose manager scope just changed.
+            from command_menus import refresh_menus_for_restaurant
+
+            asyncio.create_task(refresh_menus_for_restaurant(restaurant_id))
         else:
             await message.answer("❌ Restaurant not found.")
             
