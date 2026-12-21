@@ -1,19 +1,20 @@
 """Command-menu builders, plan and application tests (no real Telegram calls)."""
+import inspect
 import unittest
 from types import SimpleNamespace
 
 from aiogram.types import (
     BotCommandScopeAllGroupChats,
     BotCommandScopeAllPrivateChats,
-    BotCommandScopeChat,
     BotCommandScopeDefault,
 )
 
+import bot as bot_module
+import main as main_module
 import staff_guard
 from command_menus import (
     ADMIN,
     ADMIN_SPECS,
-    CUSTOMER,
     CUSTOMER_SPECS,
     DISPATCH,
     KITCHEN,
@@ -243,6 +244,24 @@ class ApplyTests(unittest.IsolatedAsyncioTestCase):
         set_chats = [getattr(scope, "chat_id", None) for _, scope in bot.set_calls]
         self.assertIn(-100, set_chats)
         self.assertNotIn(-300, set_chats)
+
+
+class WiringTests(unittest.TestCase):
+    def test_startup_refreshes_shared_and_delivery_bots_in_background(self):
+        source = inspect.getsource(main_module.on_startup)
+        self.assertIn("asyncio.create_task(apply_command_menus(bot))", source)
+        self.assertIn("asyncio.create_task(apply_command_menus(dbot))", source)
+
+    def test_menu_refresh_after_manager_and_delivery_bot_changes(self):
+        self.assertIn(
+            "apply_command_menus(new_bot)",
+            inspect.getsource(main_module.reload_delivery_bots),
+        )
+        for handler in (bot_module.register_manager, bot_module.set_manager):
+            self.assertIn(
+                "refresh_menus_for_restaurant",
+                inspect.getsource(handler),
+            )
 
 
 if __name__ == "__main__":
