@@ -174,18 +174,25 @@ class StaffGuardMiddleware(BaseMiddleware):
             return event.message.chat if event.message is not None else None
         return None
 
-    async def _staff_context(self, event, data: dict) -> bool:
+    async def _staff_context(self, event, data: dict) -> tuple[bool, str]:
+        """Return (in_staff_context, reason) with the precise staff trigger."""
         chat = self._chat(event)
         if chat is not None:
             chat_type = str(getattr(chat, "type", "") or "").lower()
             if chat_type and chat_type != "private":
-                return True  # group / supergroup (and any other non-private chat)
+                # group / supergroup (and any other non-private chat)
+                return True, "group_chat"
         user = getattr(event, "from_user", None)
-        return await is_staff(
-            self.supabase,
-            chat_id=getattr(chat, "id", None),
-            user_id=getattr(user, "id", None),
-        )
+        ids = await _staff_cache.ids(self.supabase)
+        user_id = getattr(user, "id", None)
+        chat_id = getattr(chat, "id", None)
+        # In a private chat chat.id == from_user.id, so check the user first:
+        # a match there is a staff *user*, not a staff chat id.
+        if _id_matches(user_id, ids):
+            return True, "staff_user"
+        if _id_matches(chat_id, ids):
+            return True, "staff_chat_id"
+        return False, ""
 
     @staticmethod
     async def _message_allowed(event, data: dict) -> bool:
@@ -201,6 +208,37 @@ class StaffGuardMiddleware(BaseMiddleware):
         return False
 
     @staticmethod
+    def _drop_data(event, kind: str) -> str:
+        """Only the command name or callback data - never the message body."""
+        if kind == "message":
+            text = getattr(event, "text", None) or getattr(event, "caption", None)
+            return parse_command(text) or ""
+        return str(getattr(event, "data", None) or "")[:40]
+
+    @staticmethod
+    def _log_drop(kind: str, event, staff_reason: str, data: str) -> None:
+        data = data[:40]
+        # The allow-list failure is the most precise reason when there is a
+        # command or callback_data to name; otherwise report what made it staff.
+        if data:
+            reason = "not_allowed_command" if kind == "message" else "not_allowed_callback"
+        else:
+            reason = staff_reason or (
+                "not_allowed_command" if kind == "message" else "not_allowed_callback"
+            )
+        chat = StaffGuardMiddleware._chat(event)
+        user = getattr(event, "from_user", None)
+        logging.info(
+            "STAFF_GUARD drop kind=%s chat_id=%s chat_type=%s user_id=%s reason=%s data=%s",
+            kind,
+            getattr(chat, "id", None),
+            str(getattr(chat, "type", "") or ""),
+            getattr(user, "id", None),
+            reason,
+            data,
+        )
+
+    @staticmethod
     async def _answer_quietly(callback: CallbackQuery) -> None:
         try:
             await callback.answer()  # exactly once, no text: stops the spinner
@@ -208,11 +246,15 @@ class StaffGuardMiddleware(BaseMiddleware):
             logging.debug("Could not acknowledge dropped staff callback", exc_info=True)
 
     async def __call__(self, handler, event, data: dict):
-        if isinstance(event, (Message, CallbackQuery)) and await self._staff_context(event, data):
-            if isinstance(event, Message):
-                if not await self._message_allowed(event, data):
-                    return None  # silently dropped: no reply is sent
-            elif not is_staff_callback(event.data):
-                await self._answer_quietly(event)
-                return None
+        if isinstance(event, (Message, CallbackQuery)):
+            in_staff_context, staff_reason = await self._staff_context(event, data)
+            if in_staff_context:
+                if isinstance(event, Message):
+                    if not await self._message_allowed(event, data):
+                        self._log_drop("message", event, staff_reason, self._drop_data(event, "message"))
+                        return None  # silently dropped: no reply is sent
+                elif not is_staff_callback(event.data):
+                    self._log_drop("callback", event, staff_reason, self._drop_data(event, "callback"))
+                    await self._answer_quietly(event)
+                    return None
         return await handler(event, data)
