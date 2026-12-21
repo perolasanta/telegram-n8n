@@ -252,7 +252,7 @@ class StaffGuardLoggingTests(unittest.IsolatedAsyncioTestCase):
             "manager_telegram_id": 2,
             "dispatch_group_id": -3,
         }])
-        with self.assertLogs(level="INFO") as logs:
+        with self.assertLogs(level="DEBUG") as logs:
             await cache.ids(fake)
         self.assertEqual(len(logs.output), 1)
         self.assertTrue(logs.output[0].endswith("STAFF_GUARD refreshed count=3"))

@@ -142,7 +142,7 @@ class _StaffIdCache:
                     normalized = _normalize_id(row.get(column))
                     if normalized is not None:
                         ids.add(normalized)
-            logging.info("STAFF_GUARD refreshed count=%s", len(ids))
+            logging.debug("STAFF_GUARD refreshed count=%s", len(ids))
             self._ids = frozenset(ids)
             self._expires_at = time.monotonic() + self._ttl
             return self._ids
