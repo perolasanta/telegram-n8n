@@ -1,5 +1,13 @@
-"""Pure command-menu builders and plan tests (no Telegram calls)."""
+"""Command-menu builders, plan and application tests (no real Telegram calls)."""
 import unittest
+from types import SimpleNamespace
+
+from aiogram.types import (
+    BotCommandScopeAllGroupChats,
+    BotCommandScopeAllPrivateChats,
+    BotCommandScopeChat,
+    BotCommandScopeDefault,
+)
 
 import staff_guard
 from command_menus import (
@@ -17,6 +25,8 @@ from command_menus import (
     build_menu_plan,
     clean_id,
     commands_for_role,
+    refresh_menus_for_restaurant,
+    apply_command_menus,
 )
 
 
@@ -119,6 +129,120 @@ class IdAndPlanTests(unittest.TestCase):
         self.assertTrue(set(names(commands_for_role(ADMIN))).isdisjoint(
             names(build_customer_commands())
         ))
+
+
+class FakeBot:
+    def __init__(self, fail_chat=None):
+        self.set_calls = []
+        self.delete_calls = []
+        self.fail_chat = fail_chat
+
+    async def set_my_commands(self, commands, scope=None):
+        if self.fail_chat is not None and getattr(scope, "chat_id", None) == self.fail_chat:
+            raise RuntimeError("chat not found")
+        self.set_calls.append((names(commands), scope))
+        return True
+
+    async def delete_my_commands(self, scope=None):
+        self.delete_calls.append(scope)
+        return True
+
+
+class FakeQuery:
+    def __init__(self, rows, error=False):
+        self.rows = rows
+        self.error = error
+        self.filter = None
+
+    def select(self, *_args):
+        return self
+
+    def eq(self, key, value):
+        self.filter = (key, value)
+        return self
+
+    def execute(self):
+        if self.error:
+            raise RuntimeError("supabase down")
+        rows = self.rows
+        if self.filter:
+            key, value = self.filter
+            rows = [row for row in rows if row.get(key) == value]
+        return SimpleNamespace(data=rows)
+
+
+class FakeSupabase:
+    def __init__(self, rows, error=False):
+        self.rows = rows
+        self.error = error
+
+    def table(self, _name):
+        return FakeQuery(self.rows, self.error)
+
+
+ROWS = [
+    {
+        "id": "r1",
+        "kitchen_chat_id": -100,
+        "manager_telegram_id": 7,
+        "dispatch_group_id": -200,
+    },
+    {
+        "id": "r2",
+        "kitchen_chat_id": -300,
+        "manager_telegram_id": "   ",
+        "dispatch_group_id": None,
+    },
+]
+
+
+class ApplyTests(unittest.IsolatedAsyncioTestCase):
+    async def test_apply_sets_private_and_chat_scopes_and_clears_inherited(self):
+        bot = FakeBot()
+        await apply_command_menus(
+            bot, supabase_client=FakeSupabase(ROWS), admin_id=999, delay=0
+        )
+        self.assertEqual(bot.set_calls[0][0], names(build_customer_commands()))
+        self.assertIsInstance(bot.set_calls[0][1], BotCommandScopeAllPrivateChats)
+        self.assertTrue(any(isinstance(s, BotCommandScopeDefault) for s in bot.delete_calls))
+        self.assertTrue(any(isinstance(s, BotCommandScopeAllGroupChats) for s in bot.delete_calls))
+        self.assertIn(-200, [getattr(s, "chat_id", None) for s in bot.delete_calls])
+        set_chats = {getattr(scope, "chat_id", None): cmds for cmds, scope in bot.set_calls[1:]}
+        self.assertEqual(set_chats[-100], names(build_kitchen_commands()))
+        self.assertEqual(set_chats[-300], names(build_kitchen_commands()))
+        self.assertEqual(set_chats[7], names(build_manager_commands()))
+        self.assertEqual(set_chats[999], names(build_admin_commands()))
+
+    async def test_one_chat_error_logs_warning_and_does_not_stop(self):
+        bot = FakeBot(fail_chat=7)
+        with self.assertLogs(level="WARNING") as logs:
+            await apply_command_menus(
+                bot, supabase_client=FakeSupabase(ROWS), admin_id=999, delay=0
+            )
+        text = " ".join(logs.output)
+        self.assertIn("chat_id=7", text)
+        self.assertIn("RuntimeError", text)
+        set_chats = [getattr(scope, "chat_id", None) for _, scope in bot.set_calls]
+        self.assertIn(-100, set_chats)
+        self.assertIn(999, set_chats)
+
+    async def test_supabase_failure_is_only_warned(self):
+        bot = FakeBot()
+        with self.assertLogs(level="WARNING") as logs:
+            await apply_command_menus(
+                bot, supabase_client=FakeSupabase(ROWS, error=True), delay=0
+            )
+        self.assertIn("COMMAND_MENUS refresh failed", " ".join(logs.output))
+        self.assertEqual(bot.set_calls, [])
+
+    async def test_targeted_refresh_only_touches_requested_tenant(self):
+        bot = FakeBot()
+        await refresh_menus_for_restaurant(
+            "r1", bots=[bot], supabase_client=FakeSupabase(ROWS), admin_id=999, delay=0
+        )
+        set_chats = [getattr(scope, "chat_id", None) for _, scope in bot.set_calls]
+        self.assertIn(-100, set_chats)
+        self.assertNotIn(-300, set_chats)
 
 
 if __name__ == "__main__":

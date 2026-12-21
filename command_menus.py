@@ -6,7 +6,18 @@ builders describe who should *see* which commands; ``apply_command_menus``
 """
 from __future__ import annotations
 
-from aiogram.types import BotCommand
+import asyncio
+import logging
+
+from aiogram.types import (
+    BotCommand,
+    BotCommandScopeAllGroupChats,
+    BotCommandScopeAllPrivateChats,
+    BotCommandScopeChat,
+    BotCommandScopeDefault,
+)
+
+from bot import ADMIN_TELEGRAM_ID, call_with_retry_after, delivery_bots, supabase
 
 # Roles used in a menu plan. A "+"-joined role means the union of those roles.
 CUSTOMER = "customer"
@@ -154,3 +165,112 @@ def build_menu_plan(restaurants, admin_id=None) -> list[tuple[int, str]]:
         if chat_id not in roles_by_chat:
             plan.append((chat_id, DISPATCH))
     return plan
+
+
+# Supabase select used by both the full and the targeted refresh.
+RESTAURANT_SELECT = "id, kitchen_chat_id, manager_telegram_id, dispatch_group_id"
+_CALL_DELAY_SECONDS = 0.05
+
+
+async def _safe_call(scope_name, chat_id, make_call, delay):
+    """One Telegram call, one WARNING on failure, then a short polite pause."""
+    try:
+        await call_with_retry_after(make_call)
+    except Exception as exc:
+        logging.warning(
+            "COMMAND_MENUS failed chat_id=%s scope=%s error=%s",
+            chat_id, scope_name, type(exc).__name__,
+        )
+    await asyncio.sleep(delay)
+
+
+async def _apply_plan(bot, plan, delay):
+    """Set the private and per-chat scopes, then clear inherited group menus."""
+    await _safe_call(
+        "all_private_chats", "-",
+        lambda: bot.set_my_commands(
+            build_customer_commands(), scope=BotCommandScopeAllPrivateChats()
+        ),
+        delay,
+    )
+    await _safe_call(
+        "default_clear", "-",
+        lambda: bot.delete_my_commands(scope=BotCommandScopeDefault()),
+        delay,
+    )
+    await _safe_call(
+        "all_group_chats_clear", "-",
+        lambda: bot.delete_my_commands(scope=BotCommandScopeAllGroupChats()),
+        delay,
+    )
+    for chat_id, role in plan:
+        if role == DISPATCH:
+            await _safe_call(
+                "dispatch_clear", chat_id,
+                lambda cid=chat_id: bot.delete_my_commands(
+                    scope=BotCommandScopeChat(chat_id=cid)
+                ),
+                delay,
+            )
+            continue
+        try:
+            commands = commands_for_role(role)
+        except ValueError:
+            logging.warning(
+                "COMMAND_MENUS failed chat_id=%s scope=%s error=unknown_role",
+                chat_id, role,
+            )
+            continue
+        await _safe_call(
+            role, chat_id,
+            lambda cid=chat_id, cmds=commands: bot.set_my_commands(
+                cmds, scope=BotCommandScopeChat(chat_id=cid)
+            ),
+            delay,
+        )
+
+
+async def apply_command_menus(bot, *, supabase_client=None, admin_id=None, delay=None):
+    """Apply every role menu for one bot token. Never raises."""
+    try:
+        client = supabase_client if supabase_client is not None else supabase
+        admin = ADMIN_TELEGRAM_ID if admin_id is None else admin_id
+        result = await asyncio.to_thread(
+            lambda: client.table("restaurants").select(RESTAURANT_SELECT).execute()
+        )
+        rows = getattr(result, "data", None) or []
+        pause = _CALL_DELAY_SECONDS if delay is None else delay
+        await _apply_plan(bot, build_menu_plan(rows, admin), pause)
+    except Exception as exc:
+        logging.warning("COMMAND_MENUS refresh failed error=%s", type(exc).__name__)
+
+
+async def refresh_menus_for_restaurant(
+    restaurant_id, bots=None, *, supabase_client=None, admin_id=None, delay=None
+):
+    """Refresh only one tenant's chat scopes, on its bot(s). Never raises."""
+    try:
+        client = supabase_client if supabase_client is not None else supabase
+        admin = ADMIN_TELEGRAM_ID if admin_id is None else admin_id
+        result = await asyncio.to_thread(
+            lambda: client.table("restaurants")
+            .select(RESTAURANT_SELECT).eq("id", restaurant_id).execute()
+        )
+        rows = getattr(result, "data", None) or []
+        plan = build_menu_plan(rows, admin)
+        targets = list(bots) if bots is not None else []
+        if bots is None:
+            from bot import bot as shared_bot
+
+            targets.append(shared_bot)
+            delivery_bot = (
+                delivery_bots.get(str(restaurant_id))
+                or delivery_bots.get(restaurant_id)
+            )
+            if delivery_bot is not None:
+                targets.append(delivery_bot)
+        pause = _CALL_DELAY_SECONDS if delay is None else delay
+        for target in targets:
+            await _apply_plan(target, plan, pause)
+    except Exception as exc:
+        logging.warning("COMMAND_MENUS targeted refresh failed error=%s", type(exc).__name__)
