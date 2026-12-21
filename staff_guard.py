@@ -142,6 +142,7 @@ class _StaffIdCache:
                     value = row.get(column)
                     if value is not None and value != "":
                         ids.add(str(value))
+            logging.info("STAFF_GUARD refreshed count=%s", len(ids))
             self._ids = frozenset(ids)
             self._expires_at = time.monotonic() + self._ttl
             return self._ids
