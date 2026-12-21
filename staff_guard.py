@@ -139,9 +139,9 @@ class _StaffIdCache:
             ids: set[str] = set()
             for row in getattr(result, "data", None) or []:
                 for column in STAFF_ID_COLUMNS:
-                    value = row.get(column)
-                    if value is not None and value != "":
-                        ids.add(str(value))
+                    normalized = _normalize_id(row.get(column))
+                    if normalized is not None:
+                        ids.add(normalized)
             logging.info("STAFF_GUARD refreshed count=%s", len(ids))
             self._ids = frozenset(ids)
             self._expires_at = time.monotonic() + self._ttl
@@ -151,8 +151,29 @@ class _StaffIdCache:
 _staff_cache = _StaffIdCache()
 
 
+def _normalize_id(value) -> str | None:
+    """Canonical staff id, or None for null/blank/zero placeholders.
+
+    Supabase may return an id as an int or as a (possibly padded) string. An
+    unset id can arrive as None, "", whitespace, or 0; none of those may ever
+    turn a normal private-chat customer into staff.
+    """
+    if value is None or isinstance(value, bool):
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    try:
+        if int(text) == 0:
+            return None
+    except ValueError:
+        pass
+    return text
+
+
 def _id_matches(value, ids: frozenset[str]) -> bool:
-    return value is not None and str(value) in ids
+    normalized = _normalize_id(value)
+    return normalized is not None and normalized in ids
 
 
 async def is_staff(supabase, chat_id=None, user_id=None) -> bool:
