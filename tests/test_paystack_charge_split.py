@@ -141,7 +141,8 @@ class ChargeFormulaTests(unittest.TestCase):
             text = pt.build_payment_breakdown_text(charge, channel)
             self.assertIn("Order total: ₦2,400\n", text)
             self.assertIn("Payment processing fee (Paystack): ₦37\n", text)
-            self.assertIn("Total to pay: ₦2,437", text)
+            expected = "Total to pay: <b>₦2,437</b>" if channel == "telegram" else "Total to pay: *₦2,437*"
+            self.assertIn(expected, text)
 
 
 class PayloadTests(unittest.IsolatedAsyncioTestCase):

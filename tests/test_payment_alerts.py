@@ -431,7 +431,7 @@ class CustomerRoutingTests(unittest.IsolatedAsyncioTestCase):
     async def test_customer_notice_uses_originating_bot_and_channel(self):
         telegram_bot = FakeBot()
         await bot_module.notify_order_customer(telegram_bot, ORDER, "hello")
-        telegram_bot.send_message.assert_awaited_once_with(ORDER["telegram_user_id"], "hello")
+        telegram_bot.send_message.assert_awaited_once_with(ORDER["telegram_user_id"], "hello", parse_mode="HTML")
 
         whatsapp_order = {**ORDER, "order_channel": "whatsapp"}
         with patch.object(whatsapp_module, "send_text", AsyncMock()) as send:

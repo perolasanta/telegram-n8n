@@ -33,6 +33,7 @@ from paystack_transfer import (
     PaystackAmountMismatch,
     PaystackCharge,
     assert_paystack_amount,
+    bold_amount,
     build_order_status_text,
     build_payment_breakdown_text,
     compute_paystack_charge,
@@ -2991,7 +2992,7 @@ async def confirm_order(callback_query: types.CallbackQuery, state: FSMContext):
     if delivery_fee > 0:
         zone_label = f" ({tg_escape(zone_name)})" if zone_name else ""
         summary += f"🚚 Delivery fee{zone_label}: ₦{delivery_fee:,.0f}\n"
-    summary += f"\n💰 <b>Total: ₦{total:,.0f}</b>\n\nSelect payment method:"
+    summary += f"\n💰 Total: {bold_amount(f'₦{total:,.0f}', 'telegram')}\n\nSelect payment method:"
 
     allowed_methods = available_payment_methods(
         order_type, restaurant_settings.get("pay_on_delivery_enabled"),
@@ -3023,7 +3024,8 @@ async def confirm_order(callback_query: types.CallbackQuery, state: FSMContext):
     
     await callback_query.message.answer(
         summary,
-        reply_markup=keyboard
+        reply_markup=keyboard,
+        parse_mode="HTML",
     )
     await callback_query.answer()
 
@@ -3487,11 +3489,12 @@ async def payment_delivery(callback_query: types.CallbackQuery, state: FSMContex
         await callback_query.message.answer(
             f"✅ Order placed successfully!\n"
             f"Order ID: #{order_id[:8]}\n"
-            f"💰 Total: ₦{total_price:,.0f}\n"
+            f"💰 Total: {bold_amount(f'₦{total_price:,.0f}', 'telegram')}\n"
             f"💵 Payment Method: Pay on Delivery\n\n"
             f"Please have cash ready when your order arrives.\n"
             f"Your receipt will be sent when your order is ready.\n\n"
-            f"<i>Powered by Chowlin 🍽️</i>"
+            f"<i>Powered by Chowlin 🍽️</i>",
+            parse_mode="HTML",
         )
 
         # Clear cart
@@ -3553,11 +3556,12 @@ async def payment_cash(callback_query: types.CallbackQuery, state: FSMContext, b
         await callback_query.message.answer(
             f"✅ Order placed successfully!\n"
             f"Order ID: #{order_id[:8]}\n"
-            f"💰 Total: ₦{total_price:,.0f}\n"
+            f"💰 Total: {bold_amount(f'₦{total_price:,.0f}', 'telegram')}\n"
             f"💵 Payment Method: Cash Payment\n\n"
             f"Please pay cash when collecting your order.\n"
             f"Your receipt will be sent when your order is ready.\n\n"
-            f"<i>Powered by Chowlin 🍽️</i>"
+            f"<i>Powered by Chowlin 🍽️</i>",
+            parse_mode="HTML",
         )
 
         # Clear cart
@@ -3632,7 +3636,8 @@ async def payment_paystack(callback_query: types.CallbackQuery, state: FSMContex
             f"{build_payment_breakdown_text(charge, 'telegram')}\n\n"
             f"Please complete your payment using the link below:\n{payment_url}\n\n"
             f"After Paystack confirms payment, your order will be sent to the kitchen.\n\n"
-            f"<i>Powered by Chowlin 🍽️</i>"
+            f"<i>Powered by Chowlin 🍽️</i>",
+            parse_mode="HTML",
         )
 
         await state.update_data(cart={})
@@ -3740,6 +3745,7 @@ async def payment_instant_transfer(callback_query: types.CallbackQuery, state: F
                 f"{build_payment_breakdown_text(charge, 'telegram')}\nExpires: {expires} WAT\n\n"
                 f"Transfer the exact amount shown above. Your order is confirmed automatically once payment arrives. {transfer_customer_wording('telegram')}",
                 reply_markup=keyboard,
+                parse_mode="HTML",
             )
         except Exception:
             logging.exception("Instant transfer setup failed stage=send_details_failed channel=telegram restaurant_id=%s order_id=%s paystack_reference=%s", restaurant_id, order_id, reference)
@@ -3787,9 +3793,15 @@ async def _remove_check_payment_button(callback_query, tg_bot, status_text: str)
         return False
     is_photo = bool(getattr(message, "photo", None))
     base = getattr(message, "caption", None) if is_photo else getattr(message, "text", None)
-    text = f"{base}\n\n{status_text}" if base else status_text
+    # Rebuild from the message entities, not plain text: html_text keeps the
+    # bold total and re-escapes characters such as < and & in bank details.
+    base_html = getattr(message, "html_text", None)
+    if not isinstance(base_html, str) or not base_html:
+        base_html = tg_escape(base) if base else ""
+    text = f"{base_html}\n\n{status_text}" if base_html else status_text
     return await _edit_message_with_retry(
-        tg_bot, chat_id, message_id, text=text, reply_markup=None, is_photo=is_photo
+        tg_bot, chat_id, message_id, text=text, reply_markup=None,
+        is_photo=is_photo, parse_mode="HTML",
     )
 
 
@@ -3883,7 +3895,9 @@ async def check_instant_transfer(
         answer = build_order_status_text(current, row, "telegram")
         if final:
             await _remove_check_payment_button(callback_query, tg_bot, answer)
-        await _answer_payment_check(callback_query, answer, show_alert=True)
+        # Callback alerts are plain text: no <b> tags or HTML entities there.
+        plain_answer = build_order_status_text(current, row, "plain")
+        await _answer_payment_check(callback_query, plain_answer, show_alert=True)
     except Exception as exc:
         logging.warning("Check payment failed order_id=%s error=%s", reference, type(exc).__name__)
         await _report_check_payment_failure(callback_query, reference)
@@ -4135,7 +4149,7 @@ async def payment_bank(callback_query: types.CallbackQuery, state: FSMContext):
     
     bank_details = (
         f"🏦 <b>Bank Transfer Details</b>\n\n"
-        f"💰 Amount: ₦{total_price:,.0f}\n\n"
+        f"💰 Amount: {bold_amount(f'₦{total_price:,.0f}', 'telegram')}\n\n"
         f"<b>Account Details:</b>\n"
         f"Bank: {tg_escape(restaurant_info['bank_name'])}\n"
         f"Account Number: {tg_escape(restaurant_info['account_number'])}\n"
@@ -4144,7 +4158,7 @@ async def payment_bank(callback_query: types.CallbackQuery, state: FSMContext):
         "The restaurant will confirm it manually, which can take a few minutes."
     )
     
-    await callback_query.message.answer(bank_details)
+    await callback_query.message.answer(bank_details, parse_mode="HTML")
     await callback_query.answer()
 
 
@@ -4212,12 +4226,13 @@ async def receive_payment_proof(message: types.Message, state: FSMContext, bot: 
         await message.answer(
             f"✅ Order placed successfully!\n"
             f"Order ID: #{order_id[:8]}\n"
-            f"💰 Total: ₦{total_price:,.0f}\n"
+            f"💰 Total: {bold_amount(f'₦{total_price:,.0f}', 'telegram')}\n"
             f"💳 Payment Method: Bank Transfer\n\n"
             f"Your payment proof has been received and is being verified. "
             f"You will be notified once confirmed.\n"
             f"📄 Receipt will be sent after payment confirmation.\n\n"
-            f"<i>Powered by Chowlin 🍽️</i>"
+            f"<i>Powered by Chowlin 🍽️</i>",
+            parse_mode="HTML",
         )
 
         # Clear cart and state
@@ -4258,7 +4273,7 @@ async def notify_order_customer(bot: Bot, order: dict, message: str) -> None:
                 user_id, order.get("id"),
             )
             return
-        await bot.send_message(user_id, message)
+        await bot.send_message(user_id, message, parse_mode="HTML")
     else:
         raise ValueError("Customer notification details are missing for this order")
 
@@ -4314,6 +4329,7 @@ async def _edit_message_with_retry(
     text: str,
     reply_markup=None,
     is_photo: bool = False,
+    parse_mode: str | None = None,
 ) -> bool:
     """Edit one message, retrying once on timeout/network/rate-limit errors."""
     last_error: Exception | None = None
@@ -4325,6 +4341,7 @@ async def _edit_message_with_retry(
                     message_id=message_id,
                     caption=text,
                     reply_markup=reply_markup,
+                    **({"parse_mode": parse_mode} if parse_mode else {}),
                 )
             else:
                 await bot.edit_message_text(
@@ -4332,6 +4349,7 @@ async def _edit_message_with_retry(
                     message_id=message_id,
                     text=text,
                     reply_markup=reply_markup,
+                    **({"parse_mode": parse_mode} if parse_mode else {}),
                 )
             return True
         except TelegramRetryAfter as exc:
@@ -5759,13 +5777,15 @@ async def order_status(message: types.Message, state: FSMContext):
         keyboard = InlineKeyboardMarkup(inline_keyboard=[[
             InlineKeyboardButton(text="❌ Cancel order", callback_data=f"tcx_{o['id']}")
         ]])
+    total_text = bold_amount(f"₦{float(o['total_amount']):,.0f}", 'telegram')
     await message.answer(
         f"{emoji} <b>Active Order</b>\n\n"
         f"Order: #{o['id'][:8]}\n"
         f"Status: {build_order_status_text(o, None, 'telegram')}\n"
-        f"Payment: {o['payment_status'].capitalize()}\n"
-        f"Total: ₦{float(o['total_amount']):,.0f}",
+        f"Payment: {tg_escape(o['payment_status'].capitalize())}\n"
+        f"Total: {total_text}",
         reply_markup=keyboard,
+        parse_mode="HTML",
     )
 
 

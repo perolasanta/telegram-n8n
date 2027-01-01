@@ -8,6 +8,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, ROUND_CEILING, ROUND_HALF_UP
+import html
 import logging
 import os
 from typing import Any
@@ -310,6 +311,25 @@ def insert_payment_with_schema_fallback(db, row: dict, legacy_row: dict):
         return db.table("payments").insert(legacy_row).execute()
 
 
+def bold_amount(amount_text: str, channel: str) -> str:
+    """Bold one already-formatted amount value for its channel only.
+
+    Telegram gets HTML, WhatsApp gets single asterisks, and any other
+    channel (for example a plain-text callback alert) gets the bare value.
+    Already-bold values are returned unchanged so callers never double-bold.
+    """
+    text = str(amount_text)
+    if channel == "telegram":
+        return text if text.startswith("<b>") and text.endswith("</b>") else f"<b>{text}</b>"
+    if channel == "whatsapp":
+        return text if text.startswith("*") and text.endswith("*") and len(text) > 2 else f"*{text}*"
+    return text
+
+
+def _bold_naira(value: Any, channel: str) -> str:
+    return bold_amount(f"₦{_naira_text(value)}", channel)
+
+
 def build_payment_breakdown_text(charge: PaystackCharge, channel: str = "telegram") -> str:
     """Customer-visible breakdown; figures always come from the shared charge."""
     heading = "<b>Payment breakdown</b>" if channel == "telegram" else "Payment breakdown"
@@ -318,7 +338,7 @@ def build_payment_breakdown_text(charge: PaystackCharge, channel: str = "telegra
         f"{heading}\n"
         f"Order total: ₦{_naira_text(charge.order_total)}\n"
         f"Payment processing fee (Paystack): ₦{_naira_text(processing_fee)}\n"
-        f"Total to pay: ₦{_naira_text(charge.charged_amount)}"
+        f"Total to pay: {_bold_naira(charge.charged_amount, channel)}"
     )
 
 
@@ -356,13 +376,20 @@ def build_order_status_text(order: dict, payment: dict | None, channel: str) -> 
                         f"Payment is still pending. Bank: {payment.get('bank_name') or ''}\n"
                         f"Account name: {payment.get('account_name') or ''}\n"
                         f"Account number: {payment.get('account_number') or ''}\n"
-                        f"Amount: ₦{_naira_text(payment.get('charged_amount') or payment.get('amount') or 0)}.{remaining} "
+                        f"Amount: {_bold_naira(payment.get('charged_amount') or payment.get('amount') or 0, channel)}.{remaining} "
                         f"{transfer_customer_wording(channel)}"
                     )
+                bank_name = payment.get("bank_name") or "your transfer bank"
+                account_name = payment.get("account_name") or ""
+                account_number = payment.get("account_number") or ""
+                if channel == "telegram":
+                    bank_name = html.escape(str(bank_name), quote=False)
+                    account_name = html.escape(str(account_name), quote=False)
+                    account_number = html.escape(str(account_number), quote=False)
                 return (
-                    f"Payment is still pending. Bank: {payment.get('bank_name') or 'your transfer bank'}; "
-                    f"account: {payment.get('account_name') or ''} {payment.get('account_number') or ''}; "
-                    f"amount ₦{_naira_text(payment.get('charged_amount') or payment.get('amount') or 0)}.{remaining} "
+                    f"Payment is still pending. Bank: {bank_name}; "
+                    f"account: {account_name} {account_number}; "
+                    f"amount {_bold_naira(payment.get('charged_amount') or payment.get('amount') or 0, channel)}.{remaining} "
                     f"{transfer_customer_wording(channel)}"
                 )
             return "Your payment is still pending."
