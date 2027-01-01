@@ -48,6 +48,7 @@ from bot import (
 )
 from paystack_transfer import (
     PaystackAmountMismatch,
+    bold_amount,
     build_order_status_text,
     build_payment_breakdown_text,
     compute_paystack_charge,
@@ -2009,7 +2010,7 @@ async def handle_unusable_zone_config(state, restaurant, from_number, reason: st
 async def request_payment_method(state, restaurant, from_number):
     total = await recalculate_total(state, restaurant)
     await state.set_state("waiting_for_payment_method")
-    await send_text(restaurant["whatsapp_phone_number_id"], restaurant["whatsapp_access_token"], from_number, f"💰 Total: ₦{float(total):,.0f}")
+    await send_text(restaurant["whatsapp_phone_number_id"], restaurant["whatsapp_access_token"], from_number, f"💰 Total: {bold_amount(f'₦{float(total):,.0f}', 'whatsapp')}")
     data = await state.get_data()
     await send_payment_options(
         restaurant["whatsapp_phone_number_id"], restaurant["whatsapp_access_token"],
@@ -2404,7 +2405,8 @@ async def send_customer_order_status(restaurant, from_number, supabase):
             "id, total_amount, order_status, order_type, dispatch_sent_at, payment_method, payment_status, order_items(quantity, menu_items(name))")
         items = ", ".join(f"{x.get('quantity') or 0} x {(x.get('menu_items') or {}).get('name', 'Item')}" for x in (detail or {}).get("order_items") or [])
         current = detail or order
-        body = f"Order #{str(order.get('id'))[:8]}\n{truncate(items or 'No item details available.', 500)}\nTotal: ₦{money(order.get('total_amount')):,.0f}\n{build_order_status_text(current, None, 'whatsapp')}"
+        total_text = bold_amount(f"₦{money(order.get('total_amount')):,.0f}", 'whatsapp')
+        body = f"Order #{str(order.get('id'))[:8]}\n{truncate(items or 'No item details available.', 500)}\nTotal: {total_text}\n{build_order_status_text(current, None, 'whatsapp')}"
     await send_text(
         restaurant["whatsapp_phone_number_id"], restaurant["whatsapp_access_token"], from_number,
         body,
@@ -2857,7 +2859,7 @@ async def handle_payment_selection(button_id, state, restaurant, from_number, su
             return
         await state.update_data(payment_method="Bank Transfer")
         await state.set_state("waiting_for_payment_proof")
-        await send_text(restaurant["whatsapp_phone_number_id"], restaurant["whatsapp_access_token"], from_number, f"Bank Transfer Details\n\nAmount: ₦{float(total):,.0f}\nBank: {truncate(info.get('bank_name'), 100)}\nAccount Number: {truncate(info.get('account_number'), 64)}\nAccount Name: {truncate(info.get('account_name'), 100)}\n\nAfter paying, send a screenshot of your transfer receipt as an image in this chat. The restaurant will confirm it manually, which can take a few minutes.")
+        await send_text(restaurant["whatsapp_phone_number_id"], restaurant["whatsapp_access_token"], from_number, f"Bank Transfer Details\n\nAmount: {bold_amount(f'₦{float(total):,.0f}', 'whatsapp')}\nBank: {truncate(info.get('bank_name'), 100)}\nAccount Number: {truncate(info.get('account_number'), 64)}\nAccount Name: {truncate(info.get('account_name'), 100)}\n\nAfter paying, send a screenshot of your transfer receipt as an image in this chat. The restaurant will confirm it manually, which can take a few minutes.")
         return
     if button_id == "pay_paystack":
         await start_paystack_payment(state, restaurant, from_number, customer_name, total)
@@ -2876,7 +2878,7 @@ async def create_and_send_order(state, restaurant, from_number, customer_name, p
         await send_order_to_kitchen(bot, order_id, state, customer_name, from_number)
         low_stock_items = await deduct_inventory_for_order(order_id)
         await send_restock_alert(bot, restaurant["id"], restaurant.get("kitchen_chat_id"), low_stock_items)
-        await send_text(restaurant["whatsapp_phone_number_id"], restaurant["whatsapp_access_token"], from_number, f"✅ Order placed!\n\nOrder ID: #{order_id[:8]}\nTotal: ₦{float(total):,.0f}\nPayment: {truncate(payment_method, 100)}\n\nWe'll notify you when it is ready.\nYour receipt will be sent when your order is ready.\n\nReply MENU for options.")
+        await send_text(restaurant["whatsapp_phone_number_id"], restaurant["whatsapp_access_token"], from_number, f"✅ Order placed!\n\nOrder ID: #{order_id[:8]}\nTotal: {bold_amount(f'₦{float(total):,.0f}', 'whatsapp')}\nPayment: {truncate(payment_method, 100)}\n\nWe'll notify you when it is ready.\nYour receipt will be sent when your order is ready.\n\nReply MENU for options.")
         await clear_keeping_table_binding(state)
     except ValueError as exc:
         await send_text(restaurant["whatsapp_phone_number_id"], restaurant["whatsapp_access_token"], from_number, f"⚠️ {truncate(exc, 1000)}")
@@ -3019,7 +3021,7 @@ async def handle_payment_proof(msg, state, restaurant, from_number, supabase, bo
             return
         order_id, _ = await create_order_in_db(None, state, "Bank Transfer", data.get("customer_name", "Customer"), "whatsapp", f"wa_media:{media_id}", from_number)
         await send_order_to_kitchen(bot, order_id, state, data.get("customer_name", "Customer"), from_number, BufferedInputFile(image_bytes, filename="payment_proof.jpg"))
-        await send_text(restaurant["whatsapp_phone_number_id"], restaurant["whatsapp_access_token"], from_number, f"✅ Order placed!\n\nOrder ID: #{order_id[:8]}\nTotal: ₦{float(total):,.0f}\n\nYour payment proof is being verified.\n\nReply MENU for options.")
+        await send_text(restaurant["whatsapp_phone_number_id"], restaurant["whatsapp_access_token"], from_number, f"✅ Order placed!\n\nOrder ID: #{order_id[:8]}\nTotal: {bold_amount(f'₦{float(total):,.0f}', 'whatsapp')}\n\nYour payment proof is being verified.\n\nReply MENU for options.")
         await clear_keeping_table_binding(state)
     except ValueError as exc:
         await send_text(restaurant["whatsapp_phone_number_id"], restaurant["whatsapp_access_token"], from_number, f"⚠️ {truncate(exc, 1000)}")
