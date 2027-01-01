@@ -3793,9 +3793,15 @@ async def _remove_check_payment_button(callback_query, tg_bot, status_text: str)
         return False
     is_photo = bool(getattr(message, "photo", None))
     base = getattr(message, "caption", None) if is_photo else getattr(message, "text", None)
-    text = f"{base}\n\n{status_text}" if base else status_text
+    # Rebuild from the message entities, not plain text: html_text keeps the
+    # bold total and re-escapes characters such as < and & in bank details.
+    base_html = getattr(message, "html_text", None)
+    if not isinstance(base_html, str) or not base_html:
+        base_html = tg_escape(base) if base else ""
+    text = f"{base_html}\n\n{status_text}" if base_html else status_text
     return await _edit_message_with_retry(
-        tg_bot, chat_id, message_id, text=text, reply_markup=None, is_photo=is_photo
+        tg_bot, chat_id, message_id, text=text, reply_markup=None,
+        is_photo=is_photo, parse_mode="HTML",
     )
 
 
@@ -3889,7 +3895,9 @@ async def check_instant_transfer(
         answer = build_order_status_text(current, row, "telegram")
         if final:
             await _remove_check_payment_button(callback_query, tg_bot, answer)
-        await _answer_payment_check(callback_query, answer, show_alert=True)
+        # Callback alerts are plain text: no <b> tags or HTML entities there.
+        plain_answer = build_order_status_text(current, row, "plain")
+        await _answer_payment_check(callback_query, plain_answer, show_alert=True)
     except Exception as exc:
         logging.warning("Check payment failed order_id=%s error=%s", reference, type(exc).__name__)
         await _report_check_payment_failure(callback_query, reference)
@@ -4265,7 +4273,7 @@ async def notify_order_customer(bot: Bot, order: dict, message: str) -> None:
                 user_id, order.get("id"),
             )
             return
-        await bot.send_message(user_id, message)
+        await bot.send_message(user_id, message, parse_mode="HTML")
     else:
         raise ValueError("Customer notification details are missing for this order")
 
@@ -4321,6 +4329,7 @@ async def _edit_message_with_retry(
     text: str,
     reply_markup=None,
     is_photo: bool = False,
+    parse_mode: str | None = None,
 ) -> bool:
     """Edit one message, retrying once on timeout/network/rate-limit errors."""
     last_error: Exception | None = None
@@ -4332,6 +4341,7 @@ async def _edit_message_with_retry(
                     message_id=message_id,
                     caption=text,
                     reply_markup=reply_markup,
+                    **({"parse_mode": parse_mode} if parse_mode else {}),
                 )
             else:
                 await bot.edit_message_text(
@@ -4339,6 +4349,7 @@ async def _edit_message_with_retry(
                     message_id=message_id,
                     text=text,
                     reply_markup=reply_markup,
+                    **({"parse_mode": parse_mode} if parse_mode else {}),
                 )
             return True
         except TelegramRetryAfter as exc:
